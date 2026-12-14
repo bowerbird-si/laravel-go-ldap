@@ -2,6 +2,10 @@ package laravelldap
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
 	"maps"
 	"slices"
 
@@ -92,6 +96,22 @@ func newClient(cfg ldap.Config, transport ldap.Transport) (*ldap.Client, error) 
 type service struct {
 	manager *Manager
 	config  Config
+}
+
+func (s service) String() string {
+	return fmt.Sprintf("laravelldap.service{Config:%s}", s.config.String())
+}
+
+func (s service) GoString() string { return s.String() }
+
+func (s service) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, s.String()) }
+
+func (s service) LogValue() slog.Value { return slog.StringValue(s.String()) }
+
+func (s service) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Config Config `json:"config"`
+	}{Config: s.config})
 }
 
 // ManagerFrom returns the application's LDAP registry. The context must

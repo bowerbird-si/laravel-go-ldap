@@ -124,7 +124,7 @@ func (c Config) connectionConfig() ldap.Config {
 		DefaultSizeLimit: c.DefaultSizeLimit,
 	}
 	core.TLSMode = c.TLSMode
-	if core.TLSMode == ldap.TLSModeStartTLS && allLDAPS {
+	if allLDAPS {
 		core.TLSMode = ldap.TLSModeLDAPS
 	}
 	if core.TLSMode == ldap.TLSModeLDAPS && (core.Port == 0 || core.Port == ldap.DefaultLDAPPort && !c.portExplicit) {

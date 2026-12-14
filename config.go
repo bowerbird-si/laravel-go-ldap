@@ -245,7 +245,12 @@ func splitHost(input string) (scheme, host string, port uint16, ok bool) {
 	if strings.HasPrefix(authority, "[") {
 		return "", "", 0, false
 	}
-	for label := range strings.SplitSeq(host, ".") {
+	// Accept one optional trailing root dot on an absolute DNS name (RFC 1034 §3.1).
+	labelHost := strings.TrimSuffix(host, ".")
+	if labelHost == "" {
+		return "", "", 0, false
+	}
+	for label := range strings.SplitSeq(labelHost, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return "", "", 0, false
 		}

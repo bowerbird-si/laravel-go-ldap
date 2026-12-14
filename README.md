@@ -90,7 +90,7 @@ Pure-Go wire support uses [`github.com/go-ldap/ldap/v3`](https://github.com/go-l
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-63 tests · 100 PHP fixtures · 7 fuzz targets (counted by `kit readme`)
+71 tests · 100 PHP fixtures · 7 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

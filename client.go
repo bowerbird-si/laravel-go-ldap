@@ -207,7 +207,9 @@ func (c *Client) searchLocked(ctx context.Context, request SearchRequest) (Searc
 		response, err = c.transport.Search(ctx, request)
 	}
 	if request.SizeLimit > 0 && len(response.Entries) > request.SizeLimit {
-		response.Entries = response.Entries[:request.SizeLimit:request.SizeLimit]
+		clipped := make([]*Entry, request.SizeLimit)
+		copy(clipped, response.Entries)
+		response.Entries = clipped
 		response.SizeLimitExceeded = true
 		// Generation-aware transports can restore the previous service identity
 		// or reject a stale user identity. Other transports must bind again.
@@ -281,6 +283,35 @@ func (c *Client) FindUserAsServiceByFilter(ctx context.Context, template, userna
 	return c.findAsServiceLocked(ctx, request)
 }
 
+// FindUserAsServiceWithGroups binds the service account, finds one user, and
+// resolves that user's groups under a single session lock.
+func (c *Client) FindUserAsServiceWithGroups(ctx context.Context, template, username string, groupOptions GroupQueryOptions, attributes ...string) (*Entry, ResolvedGroups, error) {
+	request, err := c.userFilterRequest(template, username, attributes)
+	if err != nil {
+		return nil, ResolvedGroups{}, err
+	}
+	opts, err := normalizeGroupOptions(groupOptions)
+	if err != nil {
+		return nil, ResolvedGroups{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.config.timeout())
+	defer cancel()
+	session, err := c.acquire(ctx)
+	if err != nil {
+		return nil, ResolvedGroups{}, err
+	}
+	defer session.lock.unlock()
+	entry, err := c.findAsServiceLocked(ctx, request)
+	if err != nil || entry == nil {
+		return nil, ResolvedGroups{}, err
+	}
+	groups, err := c.userGroupsLocked(ctx, entry, opts, true)
+	if err != nil {
+		return nil, ResolvedGroups{}, err
+	}
+	return entry, groups, nil
+}
+
 func (c *Client) findAsServiceLocked(ctx context.Context, request SearchRequest) (*Entry, error) {
 	if err := c.bindServiceLocked(ctx); err != nil {
 		return nil, err
@@ -326,6 +357,45 @@ func (c *Client) AuthenticateUser(ctx context.Context, template, username, passw
 		return nil, err
 	}
 	return c.authenticate(ctx, request, password)
+}
+
+// AuthenticateUserWithGroups checks a login, restores the service identity, and
+// resolves the user's groups under the same session lock.
+func (c *Client) AuthenticateUserWithGroups(ctx context.Context, template, username, password string, groupOptions GroupQueryOptions, attributes ...string) (*Entry, ResolvedGroups, error) {
+	if err := ValidateBindInputs(username, password); err != nil {
+		return nil, ResolvedGroups{}, err
+	}
+	request, err := c.userFilterRequest(template, username, attributes)
+	if err != nil {
+		return nil, ResolvedGroups{}, err
+	}
+	opts, err := normalizeGroupOptions(groupOptions)
+	if err != nil {
+		return nil, ResolvedGroups{}, err
+	}
+	if err := validateRequest(request); err != nil {
+		return nil, ResolvedGroups{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.config.timeout())
+	defer cancel()
+	session, err := c.acquire(ctx)
+	if err != nil {
+		return nil, ResolvedGroups{}, err
+	}
+	defer session.lock.unlock()
+	entry, err := c.findAsServiceLocked(ctx, request)
+	if err != nil || entry == nil {
+		return nil, ResolvedGroups{}, err
+	}
+	authed, err := c.authenticateEntryLocked(ctx, session, entry, password)
+	if err != nil || authed == nil {
+		return nil, ResolvedGroups{}, err
+	}
+	groups, err := c.userGroupsLocked(ctx, authed, opts, true)
+	if err != nil {
+		return nil, ResolvedGroups{}, err
+	}
+	return authed, groups, nil
 }
 
 // AuthenticateQuery checks a password against the sole entry from a completed query.
@@ -481,10 +551,9 @@ type ResolvedGroups struct {
 	Truncated bool
 }
 
-// UserGroups resolves group membership as in BookStack LdapService::getUserGroups.
-func (c *Client) UserGroups(ctx context.Context, user *Entry, options GroupQueryOptions) (ResolvedGroups, error) {
-	if user == nil || options.MaxDepth < 0 || !validSizeLimit(options.MaxGroups) || options.MaxGroups < 0 {
-		return ResolvedGroups{}, failure(ErrConfiguration, "invalid group lookup options")
+func normalizeGroupOptions(options GroupQueryOptions) (GroupQueryOptions, error) {
+	if options.MaxDepth < 0 || !validSizeLimit(options.MaxGroups) || options.MaxGroups < 0 {
+		return GroupQueryOptions{}, failure(ErrConfiguration, "invalid group lookup options")
 	}
 	if options == (GroupQueryOptions{}) {
 		options = MemberOfGroupOptions("memberOf", true)
@@ -492,22 +561,41 @@ func (c *Client) UserGroups(ctx context.Context, user *Entry, options GroupQuery
 	if options.MaxGroups == 0 {
 		options.MaxGroups = 256
 	}
+	if options.Strategy != GroupStrategyMemberOf && options.Strategy != GroupStrategyReverseSearch {
+		return GroupQueryOptions{}, failure(ErrConfiguration, "unknown group lookup strategy")
+	}
+	return options, nil
+}
+
+// UserGroups resolves group membership as in BookStack LdapService::getUserGroups.
+func (c *Client) UserGroups(ctx context.Context, user *Entry, options GroupQueryOptions) (ResolvedGroups, error) {
+	if user == nil {
+		return ResolvedGroups{}, failure(ErrConfiguration, "invalid group lookup options")
+	}
+	opts, err := normalizeGroupOptions(options)
+	if err != nil {
+		return ResolvedGroups{}, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, c.config.timeout())
 	defer cancel()
 	if err := contextFailure(ctx); err != nil {
 		return ResolvedGroups{}, err
 	}
+	return c.userGroupsLocked(ctx, user, opts, false)
+}
+
+func (c *Client) userGroupsLocked(ctx context.Context, user *Entry, options GroupQueryOptions, hasLock bool) (ResolvedGroups, error) {
 	switch options.Strategy {
 	case GroupStrategyReverseSearch:
-		return c.reverseGroups(ctx, user, options)
+		return c.reverseGroups(ctx, user, options, hasLock)
 	case GroupStrategyMemberOf:
-		return c.memberGroups(ctx, user, options)
+		return c.memberGroups(ctx, user, options, hasLock)
 	default:
 		return ResolvedGroups{}, failure(ErrConfiguration, "unknown group lookup strategy")
 	}
 }
 
-func (c *Client) memberGroups(ctx context.Context, user *Entry, options GroupQueryOptions) (ResolvedGroups, error) {
+func (c *Client) memberGroups(ctx context.Context, user *Entry, options GroupQueryOptions, hasLock bool) (ResolvedGroups, error) {
 	attribute := options.Attribute
 	if attribute == "" {
 		attribute = "memberOf"
@@ -527,8 +615,10 @@ func (c *Client) memberGroups(ctx context.Context, user *Entry, options GroupQue
 	seenName := make(map[string]bool)
 	remaining := max(int64(options.MaxGroups)*16, 4096)
 	attribute = asciiLower(attribute)
-	add := func(entry *Entry, depth int) error {
-		for _, value := range entry.attributes[attribute] {
+	rangePrefix := attribute + ";range="
+	completeRange := rangePrefix + "0-*"
+	addValues := func(values []AttributeValue, depth int) error {
+		for _, value := range values {
 			if err := contextFailure(ctx); err != nil {
 				return err
 			}
@@ -539,10 +629,12 @@ func (c *Client) memberGroups(ctx context.Context, user *Entry, options GroupQue
 			remaining--
 			raw, ok := value.Text()
 			if !ok {
+				out.Truncated = true
 				continue
 			}
 			dn, err := ParseDistinguishedName(raw)
 			if err != nil {
+				out.Truncated = true
 				continue
 			}
 			key := dn.Normalized()
@@ -558,10 +650,31 @@ func (c *Client) memberGroups(ctx context.Context, user *Entry, options GroupQue
 		}
 		return nil
 	}
+	add := func(entry *Entry, depth int) error {
+		if err := addValues(entry.attributes[attribute], depth); err != nil {
+			return err
+		}
+		var rangedKeys []string
+		for key := range entry.attributes {
+			if strings.HasPrefix(key, rangePrefix) {
+				rangedKeys = append(rangedKeys, key)
+			}
+		}
+		slices.Sort(rangedKeys)
+		for _, key := range rangedKeys {
+			if key != completeRange {
+				out.Truncated = true
+			}
+			if err := addValues(entry.attributes[key], depth); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if err := add(user, 0); err != nil {
 		return ResolvedGroups{}, err
 	}
-	if options.Recursive && len(queue) > 0 {
+	if !hasLock && options.Recursive && len(queue) > 0 {
 		session, err := c.acquire(ctx)
 		if err != nil {
 			return ResolvedGroups{}, err
@@ -579,7 +692,7 @@ func (c *Client) memberGroups(ctx context.Context, user *Entry, options GroupQue
 			entry, err := c.readLocked(ctx, group.dn, []string{attribute})
 			if err != nil {
 				var result *Error
-				if errors.As(err, &result) && errors.Is(result, ErrSearchFailed) && result.HasCode && (result.Code == 32 || result.Code == 10) {
+				if errors.As(err, &result) && errors.Is(result, ErrSearchFailed) && result.HasCode && (result.Code == 32 || result.Code == 10 || result.Code == 4) {
 					out.Truncated = true
 					continue
 				}
@@ -606,7 +719,7 @@ func (c *Client) memberGroups(ctx context.Context, user *Entry, options GroupQue
 	return out, nil
 }
 
-func (c *Client) reverseGroups(ctx context.Context, user *Entry, options GroupQueryOptions) (ResolvedGroups, error) {
+func (c *Client) reverseGroups(ctx context.Context, user *Entry, options GroupQueryOptions, hasLock bool) (ResolvedGroups, error) {
 	match := user.DN()
 	if options.UserMatchAttribute != "" {
 		var ok bool
@@ -629,7 +742,19 @@ func (c *Client) reverseGroups(ctx context.Context, user *Entry, options GroupQu
 	if options.BaseDN != "" {
 		q.BaseDN(options.BaseDN)
 	}
-	response, err := c.SearchResponse(ctx, q)
+	var (
+		response SearchResponse
+		err      error
+	)
+	if hasLock {
+		var req SearchRequest
+		req, err = c.buildRequest(q)
+		if err == nil {
+			response, err = c.searchLocked(ctx, req)
+		}
+	} else {
+		response, err = c.SearchResponse(ctx, q)
+	}
 	if err != nil {
 		return ResolvedGroups{}, err
 	}
@@ -644,10 +769,15 @@ func (c *Client) reverseGroups(ctx context.Context, user *Entry, options GroupQu
 			break
 		}
 		if entry == nil {
+			out.Truncated = true
 			continue
 		}
 		dn, err := ParseDistinguishedName(entry.DN())
-		if err != nil || seenDN[dn.Normalized()] {
+		if err != nil {
+			out.Truncated = true
+			continue
+		}
+		if seenDN[dn.Normalized()] {
 			continue
 		}
 		seenDN[dn.Normalized()] = true

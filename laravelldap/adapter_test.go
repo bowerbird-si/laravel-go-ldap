@@ -151,9 +151,9 @@ func TestBookStackEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !slices.Equal(core.Hosts, []string{"ldaps://ldap.example.com"}) || core.BindDN != serviceDN ||
-		core.BindPassword.Value() != servicePass || core.Port != 389 || core.TLSMode != ldap.TLSModePlain ||
+		core.BindPassword.Value() != servicePass || core.Port != 636 || core.TLSMode != ldap.TLSModeLDAPS ||
 		cfg.TLSMode != ldap.TLSModePlain || core.Timeout != 750*time.Millisecond {
-		t.Fatalf("BookStack aliases failed: %v", cfg)
+		t.Fatalf("BookStack aliases failed: cfg=%v core=%v", cfg, core)
 	}
 	m := cfg.UserMapping()
 	if m.IDAttribute != "BIN;objectGUID" || m.DisplayNameAttribute != "givenName|sn" ||

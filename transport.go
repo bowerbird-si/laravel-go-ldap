@@ -512,11 +512,18 @@ func (t *WireTransport) searchWithGeneration(ctx context.Context, request Search
 }
 
 func decodedEntryBytes(entry *wire.Entry) int {
-	size := len(entry.DN)
+	// Charge structural allocation overhead alongside payload lengths so
+	// large numbers of empty attributes or values also count against the budget.
+	const (
+		entryOverhead = 128
+		attrOverhead  = 64
+		valueOverhead = 32
+	)
+	size := entryOverhead + len(entry.DN)
 	for _, attribute := range entry.Attributes {
-		size += len(attribute.Name)
+		size += attrOverhead + len(attribute.Name)
 		for _, raw := range attribute.ByteValues {
-			size += len(raw)
+			size += valueOverhead + len(raw)
 		}
 	}
 	return size

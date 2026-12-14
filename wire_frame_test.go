@@ -16,7 +16,11 @@ func testTLV(tag byte, data []byte) []byte {
 }
 
 func testResponse(op byte, fields, controls []byte) []byte {
-	body := append([]byte{0x0a, 1, 0, 0x04, 0, 0x04, 0}, fields...)
+	return testResponseWithCode(op, 0, fields, controls)
+}
+
+func testResponseWithCode(op, code byte, fields, controls []byte) []byte {
+	body := append([]byte{0x0a, 1, code, 0x04, 0, 0x04, 0}, fields...)
 	envelope := append([]byte{0x02, 1, 1}, testTLV(0x60|op, body)...)
 	return testTLV(0x30, append(envelope, controls...))
 }
@@ -27,24 +31,28 @@ func TestLDAPResultAndControlEnvelope(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		op               byte
+		code             byte
 		fields, controls []byte
 		valid            bool
 	}{
-		{"bind SASL", wire.ApplicationBindResponse, []byte{0x87, 0}, nil, true},
-		{"bind synthesized referral", wire.ApplicationBindResponse, referral, nil, true},
-		{"bind unexpected field", wire.ApplicationBindResponse, []byte{0x04, 0}, nil, false},
-		{"search SASL", wire.ApplicationSearchResultDone, []byte{0x87, 0}, nil, false},
-		{"search malformed referral", wire.ApplicationSearchResultDone, []byte{0xa3, 2, 0x02, 0}, nil, false},
-		{"extended name and value", wire.ApplicationExtendedResponse, []byte{0x8a, 1, 'x', 0x8b, 0}, nil, true},
-		{"extended reversed fields", wire.ApplicationExtendedResponse, []byte{0x8b, 0, 0x8a, 1, 'x'}, nil, false},
-		{"extended duplicate", wire.ApplicationExtendedResponse, []byte{0x8a, 1, 'x', 0x8a, 1, 'y'}, nil, false},
-		{"valid controls", wire.ApplicationSearchResultDone, nil, testTLV(0xa0, validControl), true},
-		{"empty controls", wire.ApplicationSearchResultDone, nil, testTLV(0xa0, nil), false},
-		{"malformed controls", wire.ApplicationSearchResultDone, nil, []byte{0xa0, 2, 0x04, 0}, false},
-		{"invalid criticality", wire.ApplicationSearchResultDone, nil, testTLV(0xa0, testTLV(0x30, []byte{0x04, 1, 'x', 0x01, 0})), false},
+		{"bind SASL", wire.ApplicationBindResponse, 0, []byte{0x87, 0}, nil, true},
+		{"bind referral on referral code", wire.ApplicationBindResponse, wire.LDAPResultReferral, referral, nil, true},
+		{"bind referral on success rejected", wire.ApplicationBindResponse, 0, referral, nil, false},
+		{"search referral on success rejected", wire.ApplicationSearchResultDone, 0, referral, nil, false},
+		{"search referral on referral code", wire.ApplicationSearchResultDone, wire.LDAPResultReferral, referral, nil, true},
+		{"bind unexpected field", wire.ApplicationBindResponse, 0, []byte{0x04, 0}, nil, false},
+		{"search SASL", wire.ApplicationSearchResultDone, 0, []byte{0x87, 0}, nil, false},
+		{"search malformed referral", wire.ApplicationSearchResultDone, wire.LDAPResultReferral, []byte{0xa3, 2, 0x02, 0}, nil, false},
+		{"extended name and value", wire.ApplicationExtendedResponse, 0, []byte{0x8a, 1, 'x', 0x8b, 0}, nil, true},
+		{"extended reversed fields", wire.ApplicationExtendedResponse, 0, []byte{0x8b, 0, 0x8a, 1, 'x'}, nil, false},
+		{"extended duplicate", wire.ApplicationExtendedResponse, 0, []byte{0x8a, 1, 'x', 0x8a, 1, 'y'}, nil, false},
+		{"valid controls", wire.ApplicationSearchResultDone, 0, nil, testTLV(0xa0, validControl), true},
+		{"empty controls", wire.ApplicationSearchResultDone, 0, nil, testTLV(0xa0, nil), false},
+		{"malformed controls", wire.ApplicationSearchResultDone, 0, nil, []byte{0xa0, 2, 0x04, 0}, false},
+		{"invalid criticality", wire.ApplicationSearchResultDone, 0, nil, testTLV(0xa0, testTLV(0x30, []byte{0x04, 1, 'x', 0x01, 0})), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			frame := testResponse(tc.op, tc.fields, tc.controls)
+			frame := testResponseWithCode(tc.op, tc.code, tc.fields, tc.controls)
 			if validLDAPResponse(frame, uint32(tc.op)) != tc.valid {
 				t.Fatalf("unexpected LDAP envelope validation")
 			}

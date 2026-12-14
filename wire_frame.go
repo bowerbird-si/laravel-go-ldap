@@ -224,8 +224,8 @@ func validLDAPResponse(frame []byte, expected uint32) bool {
 	}
 	op := uint32(tag & 31)
 	if op == expected {
-		_, remaining, ok := ldapResultCode(body)
-		return ok && validResultFields(op, remaining)
+		code, remaining, ok := ldapResultCode(body)
+		return ok && validResultFields(op, code, remaining)
 	}
 	if expected != wire.ApplicationSearchResultDone {
 		return false
@@ -327,8 +327,11 @@ func validResponseControls(body []byte) bool {
 	return true
 }
 
-func validResultFields(op uint32, rest []byte) bool {
+func validResultFields(op, code uint32, rest []byte) bool {
 	if len(rest) != 0 && rest[0] == 0xa3 {
+		if code != wire.LDAPResultReferral {
+			return false
+		}
 		_, referrals, next, ok := takeTLV(rest)
 		if !ok || !validReferral(referrals) {
 			return false

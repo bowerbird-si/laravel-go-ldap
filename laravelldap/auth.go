@@ -115,11 +115,20 @@ func (a *Authenticator) Attempt(ctx context.Context, username, password string) 
 	if a.client == nil {
 		return nil, invalidConfig("authenticator requires an LDAP client")
 	}
+	if a.mapping.SyncGroups {
+		entry, groups, err := a.client.AuthenticateUserWithGroups(
+			ctx, a.mapping.UserFilter, username, password, a.mapping.groupOptions(), a.requestedAttributes()...,
+		)
+		if err != nil || entry == nil {
+			return nil, err
+		}
+		return a.buildResult(entry, groups), nil
+	}
 	entry, err := a.client.AuthenticateUser(ctx, a.mapping.UserFilter, username, password, a.requestedAttributes()...)
 	if err != nil || entry == nil {
 		return nil, err
 	}
-	return a.buildResult(ctx, entry)
+	return a.buildResult(entry, ldap.ResolvedGroups{}), nil
 }
 
 // FindUser maps the sole matching entry using the service account. It does
@@ -128,11 +137,20 @@ func (a *Authenticator) FindUser(ctx context.Context, username string) (*AuthRes
 	if a.client == nil {
 		return nil, invalidConfig("authenticator requires an LDAP client")
 	}
+	if a.mapping.SyncGroups {
+		entry, groups, err := a.client.FindUserAsServiceWithGroups(
+			ctx, a.mapping.UserFilter, username, a.mapping.groupOptions(), a.requestedAttributes()...,
+		)
+		if err != nil || entry == nil {
+			return nil, err
+		}
+		return a.buildResult(entry, groups), nil
+	}
 	entry, err := a.client.FindUserAsServiceByFilter(ctx, a.mapping.UserFilter, username, a.requestedAttributes()...)
 	if err != nil || entry == nil {
 		return nil, err
 	}
-	return a.buildResult(ctx, entry)
+	return a.buildResult(entry, ldap.ResolvedGroups{}), nil
 }
 
 func (a *Authenticator) requestedAttributes() []string {
@@ -177,7 +195,7 @@ func (m UserMapping) groupOptions() ldap.GroupQueryOptions {
 	return options
 }
 
-func (a *Authenticator) buildResult(ctx context.Context, entry *ldap.Entry) (*AuthResult, error) {
+func (a *Authenticator) buildResult(entry *ldap.Entry, groups ldap.ResolvedGroups) *AuthResult {
 	mapping := a.mapping
 	dn := entry.DN()
 	uid, ok := entry.GetProperty(strings.TrimSpace(mapping.IDAttribute))
@@ -196,13 +214,9 @@ func (a *Authenticator) buildResult(ctx context.Context, entry *ldap.Entry) (*Au
 		result.Thumbnail = entry.GetBinaryFirst(attr)
 	}
 	if mapping.SyncGroups {
-		groups, err := a.client.UserGroups(ctx, entry, mapping.groupOptions())
-		if err != nil {
-			return nil, err
-		}
 		result.Groups, result.GroupDNs, result.GroupsTruncated = groups.Names, groups.DNs, groups.Truncated
 	}
-	return result, nil
+	return result
 }
 
 func displayName(entry *ldap.Entry, attributes string) string {
