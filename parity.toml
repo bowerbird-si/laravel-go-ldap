@@ -1,0 +1,114 @@
+# The PHP parity contract for this port. Format: the kit's parity/README.md.
+# Validate with `scripts/kit parity validate`; the README's parity table is generated from it.
+schema = 1
+
+[upstream]
+package = "directorytree/ldaprecord-laravel"
+version = "4.0.6"
+commit = "edd39506707e0e6a82a9273e187b33cb5de3e91a"     # the full commit SHA of that release
+license = "MIT"
+url = "https://github.com/DirectoryTree/LdapRecord-Laravel"
+
+[fixtures]
+# The fixtures come from their owner, another port of the same package. `scripts/kit parity sync`
+# copies them into `path` and copies the owner's count here; the owner's ability ids are shared.
+count = 100
+source = "github.com/bowerbird-si/laravel-rust-ldap@608c89d47bbb62d1b5748878a25658fc79f42055:conformance"
+path = "testdata/conformance"
+
+[parity]
+level = "partial"
+verified = 2026-12-14
+
+# The ability rows come from the owner: `scripts/kit parity sync` adds them as planned rows. Set each
+# row's status and tests for this port; the ids stay the owner's.
+
+[[ability]]
+id = "rfc4515-filter-escaping"
+upstream = "EscapesValues / EscapedValue::forFilter() / ldap_escape(..., LDAP_ESCAPE_FILTER)"
+status = "planned"
+core = true
+
+[[ability]]
+id = "rfc4514-dn-escaping"
+upstream = "EscapesValues / EscapedValue::forDn() / forDnAndFilter() / ldap_escape(..., LDAP_ESCAPE_DN)"
+status = "planned"
+core = true
+
+[[ability]]
+id = "all-bytes-escaping-and-unescape"
+upstream = "EscapedValue::get() (flags = 0) and EscapedValue::unescape()"
+status = "planned"
+core = true
+
+[[ability]]
+id = "distinguished-name-parsing"
+upstream = "DistinguishedName (components, attributes, values, name, head, relative, parent, assoc, isValid, isEmpty)"
+status = "planned"
+core = true
+
+[[ability]]
+id = "distinguished-name-relations-and-builder"
+upstream = "DistinguishedName (isChildOf, isParentOf, isDescendantOf, isAncestorOf, isSiblingOf) and DistinguishedNameBuilder"
+status = "planned"
+core = true
+
+[[ability]]
+id = "query-builder-compilation"
+upstream = "Query\\Builder (where, orWhere, whereEquals, whereNotEquals, whereContains, whereStartsWith, whereEndsWith, whereHas, whereNotHas, whereIn, whereBetween, whereAnr, andFilter, orFilter, notFilter, rawFilter)"
+status = "planned"
+core = true
+
+[[ability]]
+id = "active-directory-guid-and-entry-attributes"
+upstream = "Models\\Attributes\\Guid (binary/string/hex/encoded-hex conversion) and Entry case-insensitive / binary attributes"
+status = "planned"
+core = true
+
+[[ability]]
+id = "user-filter-templates-and-group-extraction"
+upstream = "BookStack LdapService::buildFilter (${user}/{user}) and group DN CN extraction / recursive memberOf & reverse group search"
+status = "planned"
+core = true
+
+[[ability]]
+id = "authentication-and-empty-password-guard"
+upstream = "Auth\\Guard::attempt() / LdapUserAuthenticator::attempt() with UsernameRequiredException and PasswordRequiredException"
+status = "planned"
+core = true
+
+[[ability]]
+id = "connection-config-tls-and-referrals"
+upstream = "Configuration\\DomainConfiguration and config/ldap.php"
+status = "planned"
+core = true
+
+[[ability]]
+id = "laravel-service-provider-and-manager"
+upstream = "LdapServiceProvider, LdapAuthServiceProvider, and Container multi-connection registry"
+status = "planned"
+core = true
+
+[[ability]]
+id = "offline-testing-fake"
+upstream = "Testing\\DirectoryEmulator"
+status = "planned"
+core = false
+
+[[ability]]
+id = "eloquent-sync-and-artisan-commands"
+upstream = "Import\\UserSynchronizer, EloquentHydrator, and Artisan CLI commands (ldap:import, ldap:test, ldap:browse)"
+status = "planned"
+core = false
+
+[[ability]]
+id = "windows-sso-and-sasl-binds"
+upstream = "Middleware\\WindowsAuthenticate and SASL bind options"
+status = "planned"
+core = false
+
+[[ability]]
+id = "directory-write-orm-and-password-changes"
+upstream = "Model::create(), save(), delete(), and allow_insecure_password_changes"
+status = "planned"
+core = false
