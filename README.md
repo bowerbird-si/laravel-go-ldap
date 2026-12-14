@@ -21,15 +21,32 @@ go get github.com/bowerbird-si/laravel-go-ldap
 package ldap_test
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/bowerbird-si/laravel-go-ldap"
+	"github.com/bowerbird-si/laravel-go-ldap/ldaptest"
 )
 
 // The quick start: the README shows this example, and CI runs it.
 func Example() {
-	fmt.Println(ldap.Version != "")
-	// Output: true
+	const dn = "uid=alice,dc=example,dc=com"
+	fake := ldaptest.NewMockTransport().
+		WithCredential(dn, "example-password").
+		WithSearchResult("(uid=alice)", ldap.NewEntry(dn).WithAttr("cn", "Alice Doe"))
+	client, err := ldap.NewWithTransport(ldap.NewConfig("ldap.example.com"), fake)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	entry, err := client.AuthenticateUser(context.Background(), "(uid={user})", "alice", "example-password")
+	if err != nil || entry == nil {
+		fmt.Println("authentication failed")
+		return
+	}
+	name, _ := entry.GetFirst("cn")
+	fmt.Println(name)
+	// Output: Alice Doe
 }
 ```
 
@@ -42,14 +59,19 @@ Follows [directorytree/ldaprecord-laravel](https://github.com/DirectoryTree/Ldap
 
 | Parity level | Abilities | Covered | Diverged | Planned | PHP fixtures | Last verified |
 | --- | --- | --- | --- | --- | --- | --- |
-| partial | 15 | 0 | 0 | 15 | 100 | 2026-12-14 |
+| partial | 15 | 4 | 10 | 1 | 100 | 2026-12-14 |
 
 Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/laravel-go-ldap/blob/main/parity.toml), with the tests that cover it or the reason it differs.
 <!-- /kit:parity -->
 
 ## Differences from PHP
 
-None yet. Every deliberate difference is listed here, with its reason.
+- DN output escapes NUL as `\00`. DN relations compare whole RDNs, and the DN builder validates attribute types.
+- `Compile` uses minimal RFC 4515 escaping. `CompileHex` and `CompileUnescaped` match the PHP query fixtures.
+- User templates require a placeholder in an assertion value. Group lookup returns decoded names and bounds nested traversal.
+- Authentication requires a completed unique match. Binds and searches use verified StartTLS by default, with operation deadlines and a search entry cap. Referral references are discarded.
+- Applications handle user synchronization and command integration in their own storage and command layers.
+- The package supports LDAPv3 simple and anonymous binds and provides directory reads and password verification.
 
 ## Installation and configuration
 
@@ -64,10 +86,13 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-ldap/blob/main/docs/i
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-2 tests · 100 PHP fixtures (counted by `kit readme`)
+22 tests · 100 PHP fixtures · 6 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
+## Related packages
+
+- [`laravel-rust-ldap`](https://github.com/bowerbird-si/laravel-rust-ldap): the Rust version of this package.
 <!-- /kit:related -->
 
 ## Contributing

@@ -26,62 +26,119 @@ verified = 2026-12-14
 [[ability]]
 id = "rfc4515-filter-escaping"
 upstream = "EscapesValues / EscapedValue::forFilter() / ldap_escape(..., LDAP_ESCAPE_FILTER)"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "conformance_test.go::TestConformance/escape-filter-injection",
+  "fuzz_test.go::FuzzEscapeFilter",
+]
 
 [[ability]]
 id = "rfc4514-dn-escaping"
 upstream = "EscapesValues / EscapedValue::forDn() / forDnAndFilter() / ldap_escape(..., LDAP_ESCAPE_DN)"
-status = "planned"
+status = "diverged"
 core = true
+reason = "DN escaping always encodes NUL as `\\00` and preserves UTF-8 character boundaries."
+tests = [
+  "conformance_test.go::TestConformance/escape-dn-nul",
+  "client_security_test.go::TestRDNStructureAndFilterGuards",
+]
 
 [[ability]]
 id = "all-bytes-escaping-and-unescape"
 upstream = "EscapedValue::get() (flags = 0) and EscapedValue::unescape()"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "conformance_test.go::TestConformance/escape-all-utf8",
+  "conformance_test.go::TestConformance/unescape-hex-mixed-case",
+]
 
 [[ability]]
 id = "distinguished-name-parsing"
 upstream = "DistinguishedName (components, attributes, values, name, head, relative, parent, assoc, isValid, isEmpty)"
-status = "planned"
+status = "diverged"
 core = true
+reason = "Decoded values retain their original bytes. Serialized components encode embedded NUL as `\\00`."
+tests = [
+  "conformance_test.go::TestConformance/dn-escaped-nul",
+  "conformance_test.go::TestConformance/dn-form-feed-is-significant",
+  "fuzz_test.go::FuzzParseDN",
+]
 
 [[ability]]
 id = "distinguished-name-relations-and-builder"
 upstream = "DistinguishedName (isChildOf, isParentOf, isDescendantOf, isAncestorOf, isSiblingOf) and DistinguishedNameBuilder"
-status = "planned"
+status = "diverged"
 core = true
+reason = "Relations compare entire RDNs and all their assertions. The builder validates attribute types."
+tests = [
+  "conformance_test.go::TestConformance/dn-relations-partial-rdn-suffix",
+  "conformance_test.go::TestConformance/dn-builder-prepend-append",
+  "client_security_test.go::TestRDNStructureAndFilterGuards",
+]
 
 [[ability]]
 id = "query-builder-compilation"
 upstream = "Query\\Builder (where, orWhere, whereEquals, whereNotEquals, whereContains, whereStartsWith, whereEndsWith, whereHas, whereNotHas, whereIn, whereBetween, whereAnr, andFilter, orFilter, notFilter, rawFilter)"
-status = "planned"
+status = "diverged"
 core = true
+reason = "Compile uses minimal RFC 4515 escaping. CompileHex and CompileUnescaped provide the PHP query representations."
+tests = [
+  "conformance_test.go::TestConformance/query-nul-and-utf8",
+  "conformance_test.go::TestConformance/query-nested-or-and",
+  "example_test.go::ExampleNewQuery",
+]
 
 [[ability]]
 id = "active-directory-guid-and-entry-attributes"
 upstream = "Models\\Attributes\\Guid (binary/string/hex/encoded-hex conversion) and Entry case-insensitive / binary attributes"
-status = "planned"
+status = "covered"
 core = true
+tests = [
+  "conformance_test.go::TestConformance/guid-binary-to-string-ad",
+  "conformance_test.go::TestConformance/guid-string-uppercase",
+  "client_security_test.go::TestEntryIdentifiersAndRedaction",
+]
 
 [[ability]]
 id = "user-filter-templates-and-group-extraction"
 upstream = "BookStack LdapService::buildFilter (${user}/{user}) and group DN CN extraction / recursive memberOf & reverse group search"
-status = "planned"
+status = "diverged"
 core = true
+reason = "Templates require a value placeholder and successful validation. Group names use decoded first RDN values. Recursive lookups use depth and count caps."
+tests = [
+  "conformance_test.go::TestConformance/bookstack-user-filter-placeholder-in-username",
+  "conformance_test.go::TestConformance/bookstack-group-names-extract",
+  "client_security_test.go::TestGroupTraversal",
+  "wire_server_test.go::TestWireGroupSkipsDanglingDNs",
+]
 
 [[ability]]
 id = "authentication-and-empty-password-guard"
 upstream = "Auth\\Guard::attempt() / LdapUserAuthenticator::attempt() with UsernameRequiredException and PasswordRequiredException"
-status = "planned"
+status = "diverged"
 core = true
+reason = "Authentication rejects blank usernames, empty passwords and NUL bytes. It requires a completed unique match and restores or closes its session before another client operation."
+tests = [
+  "client_security_test.go::TestBindGuards",
+  "client_security_test.go::TestSingleMatchFailsClosed",
+  "client_security_test.go::TestCancellationAndSharedSession",
+  "wire_server_test.go::TestWireFailedServiceRebindAndDiagnosticRedaction",
+]
 
 [[ability]]
 id = "connection-config-tls-and-referrals"
 upstream = "Configuration\\DomainConfiguration and config/ldap.php"
-status = "planned"
+status = "diverged"
 core = true
+reason = "The transport defaults to verified StartTLS, ignores referrals and enforces a deadline and entry cap for each search."
+tests = [
+  "wire_server_test.go::TestConfigEndpointResolution",
+  "wire_server_test.go::TestWireTLSModesAndAuthentication",
+  "wire_server_test.go::TestWireTLSFailsClosedAndFailover",
+  "wire_server_test.go::TestWireSearchLimitsAndProtocol",
+]
 
 [[ability]]
 id = "laravel-service-provider-and-manager"
@@ -92,23 +149,30 @@ core = true
 [[ability]]
 id = "offline-testing-fake"
 upstream = "Testing\\DirectoryEmulator"
-status = "planned"
+status = "covered"
 core = false
+tests = [
+  "client_security_test.go::TestOfflineAuthenticationAndLimits",
+  "example_test.go::Example",
+]
 
 [[ability]]
 id = "eloquent-sync-and-artisan-commands"
 upstream = "Import\\UserSynchronizer, EloquentHydrator, and Artisan CLI commands (ldap:import, ldap:test, ldap:browse)"
-status = "planned"
+status = "diverged"
 core = false
+reason = "Applications synchronize users through their own storage and command layers."
 
 [[ability]]
 id = "windows-sso-and-sasl-binds"
 upstream = "Middleware\\WindowsAuthenticate and SASL bind options"
-status = "planned"
+status = "diverged"
 core = false
+reason = "The package provides LDAPv3 simple and anonymous binds."
 
 [[ability]]
 id = "directory-write-orm-and-password-changes"
 upstream = "Model::create(), save(), delete(), and allow_insecure_password_changes"
-status = "planned"
+status = "diverged"
 core = false
+reason = "The package supports directory reads and password verification."
