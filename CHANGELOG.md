@@ -6,6 +6,22 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-14
+
+Requires Go 1.27 and `go.laravel.com` v0.3.0 (for the `laravelldap` adapter package).
+
 ### Added
 
-- The package scaffold.
+- Core framework-free `ldap` package (`github.com/bowerbird-si/laravel-go-ldap`, builds on `GOARCH=386`):
+  - RFC 4515 filter escaping, RFC 4514 DN escaping (including NUL as `\00`), hex unescaping, and one-pass `${user}` / `{user}` filter rendering.
+  - RFC 4514 Distinguished Name parser, structural whole-RDN and sorted-AVA comparison, and validated `DistinguishedNameBuilder`.
+  - Fluent `QueryBuilder` with minimal RFC 4515 `Compile()` and byte-for-byte PHP `CompileHex()` / `CompileUnescaped()`.
+  - Active Directory mixed-endian `GUID`, RFC 4530 `entryUUID`, and case-insensitive `Entry` attributes with `BIN;` hex support.
+  - Pure-Go `WireTransport` on `github.com/go-ldap/ldap/v3` (MIT) and `crypto/tls` (TLS 1.2+), defaulting to mandatory StartTLS with strict CA verification, referral suppression, BER frame/element/byte budgets, and operation deadlines.
+  - Cancellation-safe `Client` authentication with RFC 4513 empty-password bind guards, single-match user lookups, shared `TransportSession` lock, atomic service-bound group sync, and bounded recursive/reverse group traversal with explicit `Truncated` reporting.
+  - Redacted `Secret`, `Config`, `SearchRequest`, `Entry`, `AttributeValue`, and error formatting across `fmt.Formatter`, `log/slog`, and `encoding/json`.
+- Laravel for Go v0.3.0 adapter (`github.com/bowerbird-si/laravel-go-ldap/laravelldap`):
+  - `Package`, `Config` (`LDAP_*` and BookStack env aliases, StartTLS zero-value default, redacted startup errors, `APP_ENV=testing` fake guard), `Manager`, `Authenticator`, and `AuthResult`.
+- Testing helpers (`github.com/bowerbird-si/laravel-go-ldap/ldaptest`):
+  - In-memory `MockTransport` and in-process RFC 4511 BER `MockServer` supporting Plain, StartTLS, and LDAPS with ephemeral CA certificates.
+- 100 PHP 8.4 conformance fixtures (synced from `bowerbird-si/laravel-rust-ldap`), 7 Go fuzz targets with committed corpora, user docs under `docs/`, and `design/threat-model.md`.
