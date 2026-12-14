@@ -1,0 +1,109 @@
+# The package's home page on oss.bowerbird.si (the docs site reads it at a pinned commit). The docs overview is
+# docs/index.md. Keep the claims in step with the README; every example here is checked against it.
+
+tagline = "Pure-Go LDAPv3 client, RFC 4515/4514 escaping, directory queries, and Laravel for Go auth adapter."
+lead = "Go port of directorytree/ldaprecord-laravel v4.0.6 and directorytree/ldaprecord v4.1.3 verified against 100 PHP 8.4 fixtures. Built with pure-Go go-ldap/ldap/v3 and crypto/tls, StartTLS by default, RFC 4513 empty-password guards, in-process MockServer and MockTransport testing, and a Laravel for Go v0.3.0 adapter."
+install = "go get github.com/bowerbird-si/laravel-go-ldap"
+
+[[feature]]
+title = "Pure-Go StartTLS and LDAPS"
+text = "Connects with go-ldap/ldap/v3 (MIT) and crypto/tls (TLS 1.2+) with zero libldap or OpenSSL bindings. Defaults to mandatory RFC 4511 StartTLS with strict CA verification, custom PEM CA bundles, and referral suppression."
+
+[[feature]]
+title = "RFC 4515 / 4514 escaping and DNs"
+text = "Escapes filter and DN values (including NUL as \\00 in DN values), parses Distinguished Names with whole-RDN and sorted AVA comparisons, and validates attribute types in DistinguishedNameBuilder."
+
+[[feature]]
+title = "Fluent queries and AD GUIDs"
+text = "Compose injection-safe filters with QueryBuilder (WhereEquals, OrGroup, WhereMemberOf, Compile vs PHP CompileHex) and convert 16-byte mixed-endian Active Directory objectGUID values."
+
+[[feature]]
+title = "Fail-closed auth and group sync"
+text = "Rejects blank usernames, empty passwords, and NUL bytes before I/O, fails closed on ErrAmbiguousUser or sizeLimitExceeded, rebinds the service account under a shared TransportSession lock, and bounds recursive group lookups."
+
+[[feature]]
+title = "Laravel for Go v0.3.0 adapter"
+text = "Register laravelldap.New() to load ldaprecord-laravel and BookStack LDAP_* env vars, validate config at boot, manage named connections, and resolve users with laravelldap.Attempt."
+
+[[feature]]
+title = "Secret hygiene and offline testing"
+text = "Masks passwords with ldap.Secret, redacts PII and server diagnostics from logs and errors, and ships ldaptest.MockTransport plus an in-process RFC 4511 MockServer."
+
+[[example]]
+title = "Escape filters, parse DNs, and build queries"
+text = "Guard against RFC 4515 filter injection, parse Distinguished Names, and compile readable or full-hex LDAP filters."
+lang = "go"
+code = '''
+safe := ldap.EscapeFilterValue("alice)(uid=*")
+// safe == `alice\29\28uid=\2a`
+
+dn, err := ldap.ParseDistinguishedName(`cn=Doe\, Alice,ou=Users,dc=example,dc=com`)
+if err != nil {
+	return err
+}
+// dn.Name() == "Doe, Alice"
+// dn.Parent() == "ou=Users,dc=example,dc=com"
+
+query := ldap.NewQuery().
+	WhereEquals("objectClass", "person").
+	WhereStartsWith("cn", "Alice ")
+// query.Compile() == "(&(objectClass=person)(cn=Alice *))"
+'''
+
+[[example]]
+title = "Authenticate users offline with MockTransport"
+text = "Exercise user lookup, credential binding, and attribute mapping with ldaptest.MockTransport and laravelldap.Authenticator."
+lang = "go"
+code = '''
+dn := "uid=alice,dc=example,dc=com"
+fake := ldaptest.NewMockTransport().
+	WithCredential(dn, "synthetic-password").
+	WithSearchResult("(&(uid=alice))", ldap.NewEntry(dn).
+		WithAttr("uid", "alice").
+		WithAttr("cn", "Alice Doe"))
+
+client, err := ldap.NewWithTransport(ldap.NewConfig("ldap.example.com"), fake)
+if err != nil {
+	return err
+}
+auth := laravelldap.NewAuthenticator(client, laravelldap.DefaultUserMapping())
+result, err := auth.Attempt(ctx, "alice", "synthetic-password")
+if err != nil {
+	return err
+}
+// result.DisplayName == "Alice Doe"
+'''
+
+[[example]]
+title = "Register the Laravel for Go package"
+text = "Install laravelldap.New() in laravel.Options.Packages to load LDAP_* settings and validate connections on boot."
+lang = "go"
+code = '''
+options := laravel.Options{
+	Packages: []laravel.Package{
+		laravelldap.New(func(cfg *laravelldap.Config) {
+			cfg.Hosts = []string{"ldap.example.com"}
+			cfg.BaseDN = "dc=example,dc=com"
+		}),
+	},
+}
+// Pass options to laravel.New when starting the application.
+_ = options
+'''
+
+[[example]]
+title = "Decode Active Directory binary objectGUID"
+text = "Convert 16-byte mixed-endian Active Directory objectGUID bytes into canonical UUID strings and RFC 4515 filter hex."
+lang = "go"
+code = '''
+raw := []byte{
+	0x27, 0x01, 0x2b, 0x2f, 0x56, 0xb4, 0xc8, 0x45,
+	0xb8, 0xe3, 0x25, 0xc8, 0x9e, 0x4a, 0x1f, 0x90,
+}
+guid, err := ldap.GUIDFromBytes(raw)
+if err != nil {
+	return err
+}
+// guid.String() == "2f2b0127-b456-45c8-b8e3-25c89e4a1f90"
+// guid.EncodedHex() == `\27\01\2b\2f\56\b4\c8\45\b8\e3\25\c8\9e\4a\1f\90`
+'''

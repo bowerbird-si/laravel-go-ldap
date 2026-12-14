@@ -75,7 +75,9 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 
 ## Installation and configuration
 
-See the [guide](https://github.com/bowerbird-si/laravel-go-ldap/blob/main/docs/index.md).
+See the [guide](docs/index.md), including [Getting started](docs/getting-started.md), the [Cookbook](docs/cookbook.md), [Migrating from PHP](docs/migrating-from-php.md), [Security](docs/security.md), and [Troubleshooting](docs/troubleshooting.md).
+
+Pure-Go wire support uses [`github.com/go-ldap/ldap/v3`](https://github.com/go-ldap/ldap) (MIT) and [`github.com/go-asn1-ber/asn1-ber`](https://github.com/go-asn1-ber/asn1-ber) (MIT) with Go's standard `crypto/tls`.
 
 ## Compatibility
 
@@ -86,7 +88,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-ldap/blob/main/docs/i
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-38 tests · 100 PHP fixtures · 6 fuzz targets (counted by `kit readme`)
+43 tests · 100 PHP fixtures · 6 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
@@ -104,7 +106,7 @@ sure, open an issue first.
 
 ## Credits
 
-Based on [directorytree/ldaprecord-laravel](https://github.com/DirectoryTree/LdapRecord-Laravel). Its licence notice is in [NOTICE](NOTICE).
+Based on [directorytree/ldaprecord](https://github.com/DirectoryTree/LdapRecord) and [directorytree/ldaprecord-laravel](https://github.com/DirectoryTree/LdapRecord-Laravel). Built on [go-ldap/ldap](https://github.com/go-ldap/ldap) (MIT) and [go-asn1-ber/asn1-ber](https://github.com/go-asn1-ber/asn1-ber) (MIT). Upstream licence notices are in [NOTICE](NOTICE).
 
 ## Status and licence
 
