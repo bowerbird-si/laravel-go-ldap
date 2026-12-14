@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	ber "github.com/go-asn1-ber/asn1-ber"
 	wire "github.com/go-ldap/ldap/v3"
@@ -128,6 +129,7 @@ func TestGroupRangedAndInvalidAndSizeLimitedReads(t *testing.T) {
 
 		cfg := ldap.NewConfig(server.Addr())
 		cfg.TLSMode = ldap.TLSModePlain
+		cfg.Timeout = 30 * time.Second
 		client, err := ldap.New(cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -174,6 +176,7 @@ func TestWireStructuralOverheadAndContradictoryReferral(t *testing.T) {
 
 		cfg := ldap.NewConfig(server.Addr())
 		cfg.TLSMode = ldap.TLSModePlain
+		cfg.Timeout = 30 * time.Second
 		client, err := ldap.New(cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -222,6 +225,7 @@ func TestWireStructuralOverheadAndContradictoryReferral(t *testing.T) {
 
 		cfg := ldap.NewConfig(server.Addr())
 		cfg.TLSMode = ldap.TLSModePlain
+		cfg.Timeout = 30 * time.Second
 		client, err := ldap.New(cfg)
 		if err != nil {
 			t.Fatal(err)

@@ -211,7 +211,9 @@ func TestWireSearchLimitsAndProtocol(t *testing.T) {
 				}
 				return ldaptest.SearchReply{Entries: []*ldap.Entry{ldap.NewEntry(userDN)}}
 			}})
-			transport := dialer(t, wireConfig(server, ldap.TLSModePlain))
+			cfg := wireConfig(server, ldap.TLSModePlain)
+			cfg.Timeout = 30 * time.Second
+			transport := dialer(t, cfg)
 			req := ldap.SearchRequest{Filter: userFilter, SizeLimit: 1}
 			got, err := transport.Search(t.Context(), req)
 			if !errors.Is(err, test.want) || len(got.Entries) != test.count || got.SizeLimitExceeded != test.partial {
@@ -535,7 +537,9 @@ func TestWireSearchBudgets(t *testing.T) {
 					return ldaptest.SearchReply{}
 				},
 			})
-			transport := dialer(t, wireConfig(server, ldap.TLSModePlain))
+			cfg := wireConfig(server, ldap.TLSModePlain)
+			cfg.Timeout = 30 * time.Second
+			transport := dialer(t, cfg)
 			req := ldap.SearchRequest{Filter: userFilter, SizeLimit: ldap.UnlimitedSizeLimit}
 			out, err := transport.Search(t.Context(), req)
 			if !errors.Is(err, ldap.ErrProtocol) || len(out.Entries) != 0 {
