@@ -74,7 +74,7 @@ if err != nil {
 
 **Goal:** Boot a Laravel for Go application with a primary connection from `LDAP_*` environment variables plus an extra named connection, and authenticate via `laravelldap.Attempt`.
 
-**Setup:** Import `go.laravel.com` (`laravel`), `github.com/bowerbird-si/laravel-go-ldap`, and `github.com/bowerbird-si/laravel-go-ldap/laravelldap`.
+**Setup:** With the primary test directory seeded for Alice, import `errors`, `go.laravel.com` (`laravel`), `go.laravel.com/config`, `github.com/bowerbird-si/laravel-go-ldap`, and `github.com/bowerbird-si/laravel-go-ldap/laravelldap`.
 
 ```go
 app, err := laravel.New(laravel.Options{
@@ -84,13 +84,13 @@ app, err := laravel.New(laravel.Options{
 		"SESSION_DRIVER":   "memory",
 		"CACHE_STORE":      "memory",
 		"QUEUE_CONNECTION": "sync",
+		"LDAP_HOST": primaryServer.Addr(),
+		"LDAP_BASE_DN": "dc=example,dc=com",
+		"LDAP_USERNAME": "cn=svc,dc=example,dc=com",
+		"LDAP_PASSWORD": "svc-password",
 	}),
 	Packages: []laravel.Package{
 		laravelldap.New(func(cfg *laravelldap.Config) {
-			cfg.Hosts = []string{primaryServer.Addr()}
-			cfg.BaseDN = "dc=example,dc=com"
-			cfg.Username = "cn=svc,dc=example,dc=com"
-			cfg.Password = ldap.NewSecret("svc-password")
 			cfg.TLSCACert = primaryServer.CAPEM()
 
 			audit := ldap.NewConfig(auditServer.Addr())
@@ -108,11 +108,20 @@ if err != nil {
 }
 defer app.Close()
 
-auditClient, err := laravelldap.ConnectionFrom(app.Context(ctx), "audit")
+appCtx := app.Context(ctx)
+auditClient, err := laravelldap.ConnectionFrom(appCtx, "audit")
 if err != nil {
 	return err
 }
 _ = auditClient
+
+result, err := laravelldap.Attempt(appCtx, "alice", "alice-password")
+if err != nil {
+	return err
+}
+if result == nil {
+	return errors.New("LDAP login did not match a valid account")
+}
 ```
 
 **How it works and pitfalls:** `laravelldap.Package.Register` validates all primary and named connections at boot. If a named connection repeats the primary `DefaultConnection` name, or if `LDAP_PASSWORD` is set without `LDAP_USERNAME`, `laravel.New` returns an error matching `ldap.ErrConfiguration` and refuses to start.
@@ -156,17 +165,17 @@ if err != nil {
 _ = reverseGroups
 ```
 
-**How it works and pitfalls:** Recursive `memberOf` traversal deduplicates normalized whole-RDN DNs so cycles (`child -> parent -> child`) terminate safely, caps depth at `MaxDepth` (default `8`) and total groups at `MaxGroups` (default `256`), and skips dangling (`32`) or referred (`10`) group DNs.
+**How it works and pitfalls:** Recursive `memberOf` traversal deduplicates normalized whole-RDN DNs so cycles (`child -> parent -> child`) terminate safely, caps depth at `MaxDepth` (default `8`) and total groups at `MaxGroups` (default `256`), and skips missing or referred groups. Check `Truncated` before using the memberships for authorization.
 
 ## Recipe 4: Build injection-safe filters and inspect Distinguished Names
 
-**Goal:** Compose compound RFC 4515 filters from untrusted user input and enforce OU boundaries using whole-RDN Distinguished Name hierarchy checks.
+**Goal:** Compose compound RFC 4515 filters from untrusted user input and scope the directory search to the users OU.
 
 **Setup:** Import `github.com/bowerbird-si/laravel-go-ldap`.
 
 ```go
 q := ldap.NewQuery().
-	InDN("ou=Users,dc=example,dc=com").
+	BaseDN("ou=Users,dc=example,dc=com").
 	WhereEquals("objectClass", "person").
 	OrGroup(func(g *ldap.QueryBuilder) *ldap.QueryBuilder {
 		return g.WhereEquals("uid", "alice)(|(uid=*").
@@ -189,15 +198,10 @@ usersOU, err := ldap.ParseDistinguishedName("ou=Users,dc=example,dc=com")
 if err != nil {
 	return err
 }
-partialOU, err := ldap.ParseDistinguishedName("u=Users,dc=example,dc=com")
-if err != nil {
-	return err
-}
 // userDN.IsDescendantOf(usersOU) == true
-// userDN.IsDescendantOf(partialOU) == false
 ```
 
-**How it works and pitfalls:** `QueryBuilder` escapes every assertion value and validates attribute descriptions. `DistinguishedName.IsDescendantOf` compares complete RDNs and sorted attribute value assertions, so `ou=Users,dc=example,dc=com` matches while partial suffixes such as `u=Users,dc=example,dc=com` return `false`.
+Set `BaseDN` to the intended OU so the directory server scopes the search. Use `IsDescendantOf` for structural DN comparisons in application code. It compares complete RDNs using the package's normalization rules.
 
 ## Recipe 5: Offline tests with `ldaptest.MockTransport` inside `APP_ENV=testing`
 

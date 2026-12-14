@@ -29,17 +29,17 @@ Map `directorytree/ldaprecord-laravel`, `directorytree/ldaprecord`, and BookStac
 
 `laravelldap.Config` reads both `directorytree/ldaprecord-laravel` and BookStack environment variables:
 
-| Purpose | `ldaprecord-laravel` variable | BookStack alias | Default |
+| Purpose | `ldaprecord-laravel` variable | BookStack alias | Go package default |
 | --- | --- | --- | --- |
 | Default connection | `LDAP_CONNECTION` | — | `default` |
 | Server host(s) | `LDAP_HOSTS` / `LDAP_HOST` | `LDAP_SERVER` | `[]` |
-| Port | `LDAP_PORT` | (parsed from host URL if present) | `389` (`636` with LDAPS) |
+| Port | `LDAP_PORT` | (parsed from host URL if present) | `389` for LDAP, `636` for LDAPS |
 | Base DN | `LDAP_BASE_DN` | `LDAP_BASE_DN` | `""` |
 | Service bind DN | `LDAP_USERNAME` | `LDAP_DN` | `""` |
 | Service bind password | `LDAP_PASSWORD` | `LDAP_PASS` | `""` (redacted `ldap.Secret`) |
 | Timeout | `LDAP_TIMEOUT` | `LDAP_TIMEOUT` | `5s` |
-| StartTLS | `LDAP_STARTTLS` / `LDAP_TLS` | `LDAP_START_TLS` | `true` |
-| Implicit LDAPS | `LDAP_SSL` | `ldaps://` scheme in host | `false` |
+| StartTLS | `LDAP_STARTTLS` / `LDAP_TLS` | `LDAP_START_TLS` | `TLSModeStartTLS` |
+| Implicit LDAPS | `LDAP_SSL` | `ldaps://` scheme in host | `TLSModeLDAPS` for LDAPS-only hosts |
 | Custom CA PEM or path | `LDAP_TLS_CA_CERT` | `LDAP_TLS_CA_CERT` | `""` |
 | Referrals | `LDAP_FOLLOW_REFERRALS` (accepted; referrals discarded) | `LDAP_FOLLOW_REFERRALS` | `false` |
 | Default search size limit | `LDAP_DEFAULT_SIZE_LIMIT` | — | `1000` |
@@ -53,14 +53,16 @@ Map `directorytree/ldaprecord-laravel`, `directorytree/ldaprecord`, and BookStac
 
 ## Deliberate differences
 
-- **StartTLS default:** `ldap.Config` and `laravelldap.Config` default to `TLSModeStartTLS` (`LDAP_STARTTLS=true`) with strict TLS 1.2+ verification. Pass `TLSModeLDAPS` (`LDAP_SSL=true`) for implicit TLS, or `TLSModePlain` (`LDAP_STARTTLS=false`) when connecting to an isolated local plaintext directory.
+- The zero-value `TLSMode` in `ldap.Config` and `laravelldap.Config` requires verified StartTLS on LDAP endpoints. Set `TLSModeLDAPS` in Go or `LDAP_SSL=true` to select implicit TLS for bare hosts. An explicit `LDAP_PORT` is honored for endpoints using the configured scheme. Otherwise LDAPS uses port `636`. Set `TLSModePlain` in Go or `LDAP_STARTTLS=false` to permit plaintext on LDAP endpoints. `LDAP_SSL=true` takes precedence over the StartTLS environment flags. Explicit `ldaps://` endpoints use implicit TLS in every mode.
+- Register `laravelldap.New` in `laravel.Options.Packages` to install a per-application registry. Configure callbacks run after environment parsing and can set `Config.TLSMode`. Startup parsing errors name invalid LDAP variables and describe the accepted format. Marked test transports require `APP_ENV=testing`.
+- Filter and all-byte escaping hex-encode invalid UTF-8 octets. If the ignore set covers only part of a valid UTF-8 character, escaping operates on the whole character. `UnescapeHexBytes` preserves the decoded octets.
 - **Minimal RFC 4515 escaping in `QueryBuilder.Compile()`:** `Compile()` escapes only RFC 4515 filter metacharacters (`\`, `*`, `(`, `)`, and NUL) so queries remain readable. Call `CompileHex()` when full-byte hex encoding is needed, and `CompileUnescaped()` for debug display only.
 - **User filter templates:** `RenderUserFilter` escapes RFC 4515 filter metacharacters and `RenderUserFilterHex` hex-encodes every byte of the username. Both replace `${user}` and `{user}` in a single pass and require a valid template containing a placeholder in an assertion value.
 - **RFC 4514 NUL escaping:** `EscapeDNValue` encodes NUL bytes as `\00` and preserves UTF-8 character boundaries. Decoded DN values retain their original bytes while serialized DN components encode embedded NUL as `\00`.
-- **Whole-RDN comparisons and builder validation:** `DistinguishedName` relations compare complete RDNs and sorted attribute value assertions (keeping multi-valued RDNs distinct from single values containing `+`). `DistinguishedNameBuilder` validates RFC 4514 attribute types (`Build` returns an empty DN and `TryBuild` returns `ErrInvalidDN` on invalid types).
-- **Decoded group names and bounded traversal:** `ExtractGroupNames` and `UserGroups` return decoded first RDN values (`Engineering, Core`). Recursive `memberOf` traversal enforces cycle detection, a default depth limit of `8`, and a default group cap of `256`, skipping dangling (`32`) and referred (`10`) groups.
+- **Whole-RDN comparisons and builder validation:** `DistinguishedName` relations compare complete RDNs and sorted attribute value assertions (keeping multi-valued RDNs distinct from single values containing `+`). The builder preserves seeded multi-valued RDNs and BER hexstrings. `Build` returns an empty DN and `TryBuild` returns `ErrInvalidDN` for invalid seeds or attribute types.
+- **Decoded group names and bounded traversal:** `ExtractGroupNames` and `UserGroups` return decoded first RDN values (`Engineering, Core`). Recursive `memberOf` traversal enforces cycle detection, a default depth limit of `8`, and a default group cap of `256`. Missing or referred groups are omitted. Inspect `ResolvedGroups.Truncated` or `AuthResult.GroupsTruncated` before using memberships for authorization.
 - **Fail-closed authentication and lookups:** Simple binds reject empty or whitespace-only DNs, empty passwords, and NUL bytes (`ErrUsernameRequired` / `ErrPasswordRequired`). User lookups request two entries and fail closed on multiple matches (`ErrAmbiguousUser`) or incomplete results (`ErrSearchFailed` with code `4`). A password-only service config returns `ErrConfiguration`.
-- **No referral following and fixed error text:** Search result references are discarded and final referral results return `ErrSearchFailed` (code `10`). Bind and search errors expose numeric RFC 4511 result codes and fixed local names rather than raw server diagnostic text.
+- **No referral following and fixed error text:** Search result references are discarded. `SearchResponse.ReferralsReceived` reports local results with discarded references. Unique-user lookups reject these results with `ErrSearchFailed` (code `10`), as they do for a final referral result. Bind and search errors expose numeric RFC 4511 result codes and fixed local names rather than raw server diagnostic text.
 - **Read-and-authenticate scope:** `laravel-go-ldap` covers escaping, DN parsing, fluent queries, LDAPv3 simple and anonymous binds, directory reads, and group resolution. Applications synchronize users into their own storage, provide their own CLI commands, and handle SSO or directory mutations outside this package.
 
 ## Next steps

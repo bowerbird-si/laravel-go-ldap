@@ -10,12 +10,16 @@ const (
 	dnSpace = " \t\n\r"
 )
 
-type ava struct{ attribute, value string }
+type avaKey struct {
+	attribute, value string
+	ber              bool
+}
 
 // RDN is a relative distinguished name component such as cn=Alice.
 type RDN struct {
 	attribute, value string
-	assertions       []ava
+	assertions       []avaKey
+	encoded          string
 }
 
 func asciiLower(value string) string {
@@ -33,11 +37,28 @@ func asciiLower(value string) string {
 	return value
 }
 
-func newAVA(attribute, value string) ava { return ava{asciiLower(attribute), asciiLower(value)} }
+func newAVA(attribute, value string, ber bool) avaKey {
+	return avaKey{asciiLower(attribute), asciiLower(value), ber}
+}
+
+func parsedAVA(attribute, raw string) avaKey {
+	rawValue := strings.Trim(raw, dnSpace)
+	hex, hasHash := strings.CutPrefix(rawValue, "#")
+	ber := hasHash && len(hex) > 0 && len(hex)%2 == 0
+	if ber {
+		for i := 0; i < len(hex); i += 2 {
+			if _, ok := hexPair(hex[i:]); !ok {
+				ber = false
+				break
+			}
+		}
+	}
+	return newAVA(attribute, decodeDNValue(raw), ber)
+}
 
 // NewRDN creates a single-valued RDN from a type and unescaped value.
 func NewRDN(attribute, value string) RDN {
-	return RDN{attribute, value, []ava{newAVA(attribute, value)}}
+	return RDN{attribute: attribute, value: value, assertions: []avaKey{newAVA(attribute, value, false)}}
 }
 
 // Attribute returns the first attribute type.
@@ -57,11 +78,17 @@ func (r RDN) Normalized() string {
 	parts := make([]string, len(r.assertions))
 	for i, item := range r.assertions {
 		// Encode whitespace trimmed by DN parsing to keep the key unambiguous.
-		value := EscapeDNValue(item.value)
-		value = strings.NewReplacer("\t", `\09`, "\n", `\0a`, "\v", `\0b`).Replace(value)
+		value := encodeDNComponent(item.value)
+		if item.ber {
+			value = item.value
+		}
 		parts[i] = item.attribute + "=" + value
 	}
 	return strings.Join(parts, "+")
+}
+
+func encodeDNComponent(value string) string {
+	return strings.NewReplacer("\t", `\09`, "\n", `\0a`, "\v", `\0b`).Replace(EscapeDNValue(value))
 }
 
 // Equal compares assertions by ASCII case-insensitive type and value.
@@ -261,15 +288,17 @@ func (d DistinguishedName) IsSiblingOf(other DistinguishedName) bool {
 
 // DistinguishedNameBuilder builds a DN as in LdapRecord's DistinguishedNameBuilder.
 type DistinguishedNameBuilder struct {
-	rdns    []RDN
-	reverse bool
+	rdns       []RDN
+	reverse    bool
+	initialErr error
 }
 
 // NewDistinguishedNameBuilder optionally seeds a builder from an existing DN.
 func NewDistinguishedNameBuilder(initial ...string) *DistinguishedNameBuilder {
 	b := &DistinguishedNameBuilder{}
-	if len(initial) > 0 {
-		b.rdns = NewDistinguishedName(initial[0]).rdns
+	if len(initial) > 0 && strings.TrimSpace(initial[0]) != "" {
+		dn, err := ParseDistinguishedName(initial[0])
+		b.rdns, b.initialErr = dn.rdns, err
 	}
 	return b
 }
@@ -309,18 +338,27 @@ func (b *DistinguishedNameBuilder) Build() DistinguishedName {
 
 // TryBuild validates RFC 4514 attribute types before building the DN.
 func (b *DistinguishedNameBuilder) TryBuild() (DistinguishedName, error) {
-	rdns := make([]RDN, len(b.rdns))
-	for i, r := range b.rdns {
+	if b.initialErr != nil {
+		return DistinguishedName{}, b.initialErr
+	}
+	rdns := slices.Clone(b.rdns)
+	for _, r := range rdns {
 		if !validAttributeType(r.attribute) {
 			return DistinguishedName{}, failure(ErrInvalidDN, "invalid RDN attribute type")
 		}
-		rdns[i] = NewRDN(r.attribute, r.value)
 	}
 	if b.reverse {
 		slices.Reverse(rdns)
 	}
 	dn := DistinguishedName{rdns: rdns}
-	dn.raw = strings.Join(dn.Components(), ",")
+	parts := make([]string, len(rdns))
+	for i, r := range rdns {
+		parts[i] = r.encoded
+		if parts[i] == "" {
+			parts[i] = r.attribute + "=" + encodeDNComponent(r.value)
+		}
+	}
+	dn.raw = strings.Join(parts, ",")
 	return dn, nil
 }
 
@@ -343,30 +381,44 @@ func parseRDNs(raw string) ([]RDN, error) {
 		if err != nil {
 			return nil, err
 		}
-		rdns = append(rdns, RDN{attr, decodeDNValue(value), assertions})
+		rdn := RDN{attribute: attr, value: decodeDNValue(value), assertions: assertions}
+		if len(assertions) > 1 || assertions[0].ber {
+			rdn.encoded = strings.TrimLeft(segment, dnSpace)
+		}
+		rdns = append(rdns, rdn)
 	}
 	return rdns, nil
 }
 
-func parseAVAs(attr, raw string) ([]ava, error) {
+func parseAVAs(attr, raw string) ([]avaKey, error) {
 	pieces, err := splitDN(raw, '+')
 	if err != nil {
 		return nil, err
 	}
-	assertions := []ava{newAVA(attr, decodeDNValue(pieces[0]))}
+	assertions := []avaKey{parsedAVA(attr, pieces[0])}
 	for _, piece := range pieces[1:] {
 		key, value, ok := strings.Cut(piece, "=")
 		key = strings.Trim(key, dnSpace)
 		if !ok || !validAttributeType(key) {
 			return nil, failure(ErrInvalidDN, "invalid multi-valued RDN")
 		}
-		assertions = append(assertions, newAVA(key, decodeDNValue(value)))
+		assertions = append(assertions, parsedAVA(key, value))
 	}
-	slices.SortFunc(assertions, func(a, b ava) int {
+	slices.SortFunc(assertions, func(a, b avaKey) int {
 		if c := strings.Compare(a.attribute, b.attribute); c != 0 {
 			return c
 		}
-		return strings.Compare(a.value, b.value)
+		if c := strings.Compare(a.value, b.value); c != 0 {
+			return c
+		}
+		switch {
+		case a.ber && !b.ber:
+			return 1
+		case b.ber && !a.ber:
+			return -1
+		default:
+			return 0
+		}
 	})
 	return assertions, nil
 }

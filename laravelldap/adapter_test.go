@@ -3,14 +3,17 @@ package laravelldap_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -97,7 +100,7 @@ func TestLdapRecordEnvironment(t *testing.T) {
 	cfg := laravelldap.ConfigFrom(ctx)
 	wantHosts := []string{"ldap.example.com", "backup.example.com", "third.example.com"}
 	if !cfg.IsConfigured() || cfg.DefaultConnection != "directory" || !slices.Equal(cfg.Hosts, wantHosts) ||
-		cfg.Port != 389 || cfg.UseStartTLS || !cfg.UseSSL || cfg.Timeout != 8*time.Second ||
+		cfg.Port != 389 || cfg.TLSMode != ldap.TLSModeLDAPS || cfg.Timeout != 8*time.Second ||
 		cfg.UserFilter != "(uid=${user})" || cfg.EmailAttribute != "alternateMail" {
 		t.Fatalf("unexpected environment config: %v", cfg)
 	}
@@ -105,7 +108,7 @@ func TestLdapRecordEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if core.Port != 636 || core.TLSMode != ldap.TLSModeLDAPS || core.BaseDN != baseDN || core.BindDN != serviceDN ||
+	if core.Port != 389 || core.TLSMode != ldap.TLSModeLDAPS || core.BaseDN != baseDN || core.BindDN != serviceDN ||
 		core.BindPassword.Value() != servicePass || !core.FollowReferrals || core.Version != 3 ||
 		core.DefaultSizeLimit != 120 || core.TLSCACertPEM != cfg.TLSCACert || core.TLSCACertPath != "" {
 		t.Fatalf("unexpected core config: %v", core)
@@ -148,8 +151,8 @@ func TestBookStackEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !slices.Equal(core.Hosts, []string{"ldaps://ldap.example.com"}) || core.BindDN != serviceDN ||
-		core.BindPassword.Value() != servicePass || core.Port != 636 || core.TLSMode != ldap.TLSModeLDAPS ||
-		cfg.UseStartTLS || core.Timeout != 750*time.Millisecond {
+		core.BindPassword.Value() != servicePass || core.Port != 389 || core.TLSMode != ldap.TLSModePlain ||
+		cfg.TLSMode != ldap.TLSModePlain || core.Timeout != 750*time.Millisecond {
 		t.Fatalf("BookStack aliases failed: %v", cfg)
 	}
 	m := cfg.UserMapping()
@@ -589,5 +592,181 @@ func assertRedacted(t *testing.T, value slog.LogValuer, sensitive ...string) {
 				t.Fatal("sensitive content in formatted value")
 			}
 		}
+	}
+}
+
+func TestAdapterTLSMode(t *testing.T) {
+	core, err := (laravelldap.Config{Hosts: []string{"ldap.example.com"}}).ToConnectionConfig()
+	if err != nil || core.TLSMode != ldap.TLSModeStartTLS {
+		t.Fatalf("zero settings: %v, %v", core, err)
+	}
+	for _, test := range []struct {
+		name      string
+		vars      map[string]string
+		configure func(*laravelldap.Config)
+		mode      ldap.TLSMode
+		port      uint16
+	}{
+		{"default", nil, nil, ldap.TLSModeStartTLS, 389},
+		{"SSL", map[string]string{"LDAP_SSL": "true"}, nil, ldap.TLSModeLDAPS, 636},
+		{"SSL takes precedence", map[string]string{"LDAP_SSL": "true", "LDAP_STARTTLS": "false"}, nil, ldap.TLSModeLDAPS, 636},
+		{"implicit scheme", map[string]string{"LDAP_HOST": "ldaps://ldap.example.com"}, nil, ldap.TLSModeLDAPS, 636},
+		{"explicit port", map[string]string{"LDAP_SSL": "true", "LDAP_PORT": "389"}, nil, ldap.TLSModeLDAPS, 389},
+		{"plaintext env", map[string]string{"LDAP_STARTTLS": "false"}, nil, ldap.TLSModePlain, 389},
+		{"legacy TLS alias", map[string]string{"LDAP_TLS": "(false)"}, nil, ldap.TLSModePlain, 389},
+		{"plaintext callback", nil, func(c *laravelldap.Config) { c.TLSMode = ldap.TLSModePlain }, ldap.TLSModePlain, 389},
+		{"LDAPS callback", nil, func(c *laravelldap.Config) { c.TLSMode = ldap.TLSModeLDAPS }, ldap.TLSModeLDAPS, 636},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			vars := map[string]string{"LDAP_HOST": "ldap.example.com"}
+			maps.Copy(vars, test.vars)
+			ctx := appContext(t, vars, laravelldap.New(test.configure))
+			c, err := laravelldap.ConfigFrom(ctx).ToConnectionConfig()
+			if err != nil || c.TLSMode != test.mode || c.Port != test.port {
+				t.Fatalf("connection config: %v, %v", c, err)
+			}
+			endpoints, err := c.ResolvedEndpoints()
+			want := "ldap://ldap.example.com"
+			if test.mode == ldap.TLSModeLDAPS {
+				want = "ldaps://ldap.example.com"
+			}
+			want += fmt.Sprintf(":%d", test.port)
+			if err != nil || endpoints[0].URL != want || endpoints[0].UseStartTLS != (test.mode == ldap.TLSModeStartTLS) {
+				t.Fatalf("endpoint: %v, %v", endpoints, err)
+			}
+		})
+	}
+}
+
+func TestInvalidEnvironmentValuesAreRedacted(t *testing.T) {
+	const canary = "canary-secret-value-999"
+	for _, key := range []string{
+		"LDAP_PORT", "LDAP_TIMEOUT", "LDAP_SSL", "LDAP_STARTTLS", "LDAP_START_TLS", "LDAP_TLS",
+		"LDAP_VERSION", "LDAP_DEFAULT_SIZE_LIMIT", "LDAP_FOLLOW_REFERRALS", "LDAP_USER_TO_GROUPS",
+	} {
+		t.Run(key, func(t *testing.T) {
+			_, err := boot(t, map[string]string{key: canary}, laravelldap.New())
+			if !errors.Is(err, ldap.ErrConfiguration) || !strings.Contains(err.Error(), key) || strings.Contains(fmt.Sprintf("%+v", err), canary) {
+				t.Fatalf("expected redacted startup error for %s", key)
+			}
+		})
+	}
+}
+
+func TestAuthResultTruncatedGroupsAndBlankUID(t *testing.T) {
+	fake := ldaptest.NewMockTransport().WithCredential(userDN, userPass).
+		WithSearchResult(userFilter, ldap.NewEntry(userDN).WithAttr("uid", " \t").WithAttr("memberOf", groupDN))
+	client, err := ldap.NewWithTransport(ldap.NewConfig("ldap.example.com"), fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapping := laravelldap.DefaultUserMapping()
+	mapping.SyncGroups = true
+	result, err := laravelldap.NewAuthenticator(client, mapping).Attempt(t.Context(), "jane", userPass)
+	if err != nil || result == nil || result.UID != userDN || !result.GroupsTruncated || len(result.GroupDNs) != 0 {
+		t.Fatalf("unexpected result: %v, %v", result, err)
+	}
+}
+
+func TestAdapterJSONAndFormatterRedaction(t *testing.T) {
+	const canary = "canary-adapter-839"
+	cfg := laravelldap.Config{
+		Hosts: []string{"ldap.example.com", "[" + canary + "]:389"}, BaseDN: "dc=" + canary,
+		Username: "uid=" + canary, Password: ldap.NewSecret(canary), TLSCACert: canary,
+		UserFilter: "(&(uid={user})(ou=" + canary + "))", Connections: map[string]ldap.Config{canary: {BindDN: canary}},
+	}
+	result := laravelldap.AuthResult{
+		Entry: ldap.NewEntry(canary).WithAttr("cn", canary), DN: canary, UID: canary,
+		DisplayName: canary, Email: canary, Groups: []string{canary}, GroupDNs: []string{canary},
+		Thumbnail: []byte(canary), GroupsTruncated: true,
+	}
+	nested := struct {
+		Config laravelldap.Config
+		Result *laravelldap.AuthResult
+	}{cfg, &result}
+	for _, value := range []any{cfg, &cfg, result, &result, nested} {
+		data, err := json.Marshal(value)
+		if err != nil || strings.Contains(string(data), canary) || strings.Contains(string(data), "Y2FuYXJ5LWFkYXB0ZXItODM5") || !strings.Contains(string(data), "[REDACTED]") {
+			t.Fatalf("unsafe JSON for %T", value)
+		}
+		for _, verb := range []string{"%+v", "%#v", "%v", "%s", "%q", "%x"} {
+			if strings.Contains(fmt.Sprintf(verb, value), canary) {
+				t.Fatalf("unsafe %s for %T", verb, value)
+			}
+		}
+	}
+}
+
+type blockingServiceTransport struct {
+	*ldaptest.MockTransport
+	binding chan struct{}
+	release chan struct{}
+}
+
+func (b blockingServiceTransport) Bind(ctx context.Context, dn, password string) error {
+	if dn == serviceDN {
+		close(b.binding)
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return b.MockTransport.Bind(ctx, dn, password)
+}
+
+// waitingContext signals when the competing caller enters the cancellable lock.
+type waitingContext struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func (c *waitingContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+func TestAuthenticatorFindUserKeepsServiceIdentity(t *testing.T) {
+	fake := ldaptest.NewMockTransport().WithCredential(serviceDN, servicePass).WithCredential(userDN, userPass).
+		WithSearchResult(userFilter, ldap.NewEntry(userDN))
+	transport := blockingServiceTransport{fake, make(chan struct{}), make(chan struct{})}
+	cfg := ldap.NewConfig("ldap.example.com")
+	cfg.BindDN, cfg.BindPassword = serviceDN, ldap.NewSecret(servicePass)
+	client, err := ldap.NewWithTransport(cfg, transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	competitor, err := ldap.NewWithTransport(cfg, transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := laravelldap.NewAuthenticator(client, laravelldap.DefaultUserMapping())
+	found := make(chan error, 1)
+	go func() {
+		result, err := auth.FindUser(t.Context(), "jane")
+		if err == nil && (result == nil || result.DN != userDN) {
+			err = errors.New("unexpected lookup result")
+		}
+		found <- err
+	}()
+	select {
+	case <-transport.binding:
+	case err := <-found:
+		t.Fatalf("lookup did not bind: %v", err)
+	}
+	done := make(chan error, 1)
+	competingCtx := &waitingContext{Context: t.Context(), waiting: make(chan struct{})}
+	go func() { done <- competitor.BindUser(competingCtx, userDN, userPass) }()
+	<-competingCtx.waiting
+	close(transport.release)
+	if err := <-found; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if searches := fake.RecordedSearches(); len(searches) != 1 || searches[0].BoundAs != serviceDN {
+		t.Fatalf("search ran under the wrong identity: %v", searches)
 	}
 }

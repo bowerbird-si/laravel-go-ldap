@@ -229,6 +229,12 @@ func (s *MockServer) handle(conn net.Conn) {
 			secured = true
 			boundAs = ""
 		case wire.ApplicationBindRequest:
+			if s.config.TLSMode == ldap.TLSModeStartTLS && !secured {
+				if writeMessage(conn, id, resultPacket(wire.ApplicationBindResponse, wire.LDAPResultConfidentialityRequired, "")) != nil {
+					return
+				}
+				continue
+			}
 			if len(op.Children) != 3 || op.Children[0].Value != int64(3) ||
 				op.Children[2].ClassType != ber.ClassContext || op.Children[2].Tag != 0 {
 				return
@@ -246,6 +252,12 @@ func (s *MockServer) handle(conn net.Conn) {
 				return
 			}
 		case wire.ApplicationSearchRequest:
+			if s.config.TLSMode == ldap.TLSModeStartTLS && !secured {
+				if writeMessage(conn, id, resultPacket(wire.ApplicationSearchResultDone, wire.LDAPResultConfidentialityRequired, "")) != nil {
+					return
+				}
+				continue
+			}
 			r, err := decodeSearch(op)
 			if err != nil {
 				return

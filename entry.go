@@ -2,7 +2,9 @@ package ldap
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"slices"
@@ -40,6 +42,17 @@ func (a AttributeValue) String() string {
 
 // GoString returns metadata about the value.
 func (a AttributeValue) GoString() string { return a.String() }
+
+// Format writes redacted metadata for all fmt verbs.
+func (a AttributeValue) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, a.String()) }
+
+// MarshalJSON emits redacted metadata.
+func (a AttributeValue) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Bytes  int
+		Binary bool
+	}{len(a.raw), a.binary})
+}
 
 // LogValue returns metadata about the value.
 func (a AttributeValue) LogValue() slog.Value { return slog.StringValue(a.String()) }
@@ -188,23 +201,22 @@ func (e Entry) EntryUUID() (string, error) {
 
 // String returns entry metadata.
 func (e Entry) String() string {
-	counts := make(map[string]int, len(e.attributes))
-	for name, values := range e.attributes {
-		counts[name] = len(values)
-	}
-	return fmt.Sprintf("Entry{DN:%s, attributes:%q}", redacted, countsForLog(counts))
-}
-
-func countsForLog(counts map[string]int) []string {
-	names := slices.Sorted(maps.Keys(counts))
-	for i, name := range names {
-		names[i] = fmt.Sprintf("%s:%d", name, counts[name])
-	}
-	return names
+	return fmt.Sprintf("Entry{DN:%s, attributes:%d}", redacted, len(e.attributes))
 }
 
 // GoString returns entry metadata.
 func (e Entry) GoString() string { return e.String() }
+
+// Format writes redacted metadata for all fmt verbs.
+func (e Entry) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, e.String()) }
+
+// MarshalJSON emits redacted metadata.
+func (e Entry) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		DN         string
+		Attributes int
+	}{redacted, len(e.attributes)})
+}
 
 // LogValue returns entry metadata.
 func (e Entry) LogValue() slog.Value { return slog.StringValue(e.String()) }

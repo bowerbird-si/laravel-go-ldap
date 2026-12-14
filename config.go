@@ -1,7 +1,9 @@
 package ldap
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -41,7 +43,8 @@ type Config struct {
 	// Hosts lists failover endpoints in order.
 	Hosts []string
 	// Port overrides the default port for bare hostnames.
-	Port uint16
+	Port         uint16
+	explicitPort bool
 	// BaseDN is the default search base.
 	BaseDN string
 	// BindDN is the service account DN.
@@ -68,6 +71,12 @@ type Config struct {
 // DefaultConfig returns the defaults for LDAPv3 with mandatory StartTLS.
 func DefaultConfig() Config {
 	return Config{Port: DefaultLDAPPort, Timeout: DefaultTimeout, Version: 3, DefaultSizeLimit: DefaultSizeLimit}
+}
+
+// WithPort returns a copy with an explicitly chosen endpoint port, including port 389 for LDAPS.
+func (c Config) WithPort(port uint16) Config {
+	c.Port, c.explicitPort = port, true
+	return c
 }
 
 // NewConfig returns a default configuration for a host such as ldap.example.com.
@@ -151,7 +160,7 @@ func (c Config) ResolveEndpoint(rawHost string) (string, bool, error) {
 		if scheme == "ldaps" {
 			port = DefaultLDAPSPort
 		}
-		if scheme == defaultScheme && c.Port != 0 && c.Port != DefaultLDAPPort {
+		if scheme == defaultScheme && c.Port != 0 && (c.Port != DefaultLDAPPort || c.explicitPort) {
 			port = c.Port
 		}
 	}
@@ -233,12 +242,17 @@ func splitHost(input string) (scheme, host string, port uint16, ok bool) {
 	if ip, err := netip.ParseAddr(host); err == nil && strings.IndexByte(host, '%') < 0 {
 		return scheme, ip.String(), port, true
 	}
-	if host == "" || host == "." {
+	if strings.HasPrefix(authority, "[") {
 		return "", "", 0, false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", "", 0, false
+		}
 	}
 	for i := range len(host) {
 		b := host[i]
-		if !asciiLetter(b) && !asciiDigit(b) && b != '.' && b != '-' && b != '_' {
+		if !asciiLetter(b) && !asciiDigit(b) && b != '.' && b != '-' {
 			return "", "", 0, false
 		}
 	}
@@ -257,6 +271,25 @@ func (c Config) String() string {
 
 // GoString shows redacted configuration metadata.
 func (c Config) GoString() string { return c.String() }
+
+// Format writes redacted metadata for all fmt verbs.
+func (c Config) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, c.String()) }
+
+// MarshalJSON emits redacted metadata.
+func (c Config) MarshalJSON() ([]byte, error) {
+	hosts := make([]string, len(c.Hosts))
+	for i, host := range c.Hosts {
+		hosts[i] = RedactHost(host)
+	}
+	return json.Marshal(struct {
+		Hosts                                                     []string
+		Port                                                      uint16
+		TLSMode                                                   TLSMode
+		Timeout                                                   time.Duration
+		BaseDN, BindDN, BindPassword, TLSCACertPEM, TLSCACertPath string
+		DefaultSizeLimit                                          int
+	}{hosts, c.Port, c.TLSMode, c.timeout(), redacted, redacted, redacted, redacted, redacted, c.EffectiveDefaultSizeLimit()})
+}
 
 // LogValue shows redacted configuration metadata to slog.
 func (c Config) LogValue() slog.Value { return slog.StringValue(c.String()) }

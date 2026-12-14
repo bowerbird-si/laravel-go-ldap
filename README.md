@@ -59,17 +59,19 @@ Follows [directorytree/ldaprecord-laravel](https://github.com/DirectoryTree/Ldap
 
 | Parity level | Abilities | Covered | Diverged | Planned | PHP fixtures | Last verified |
 | --- | --- | --- | --- | --- | --- | --- |
-| full | 15 | 5 | 10 | 0 | 100 | 2026-12-14 |
+| full | 15 | 2 | 13 | 0 | 100 | 2026-12-14 |
 
 Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/laravel-go-ldap/blob/main/parity.toml), with the tests that cover it or the reason it differs.
 <!-- /kit:parity -->
 
 ## Differences from PHP
 
-- DN output escapes NUL as `\00`. DN relations compare whole RDNs, and the DN builder validates attribute types.
+- Filter and all-byte escaping hex-encode invalid UTF-8 octets and keep UTF-8 characters intact when applying an ignore set. Unescaping preserves decoded bytes.
+- DN output escapes NUL as `\00`. DN comparisons distinguish BER hexstrings from literal hashes. The builder validates its seed and preserves multi-valued RDNs.
 - `Compile` uses minimal RFC 4515 escaping. `CompileHex` and `CompileUnescaped` match the PHP query fixtures.
-- User templates require a placeholder in an assertion value. Group lookup returns decoded names and bounds nested traversal.
-- Authentication requires a completed unique match. Binds and searches use verified StartTLS by default, with operation deadlines and a search entry cap. Referral references are discarded.
+- User templates require a placeholder in an assertion value. Group lookup returns decoded names and marks incomplete memberships.
+- Authentication requires a completed unique match. Regular searches can return local entries with a discarded-reference flag. The wire transport bounds operation time, response bytes, and search entries.
+- The Laravel for Go provider installs a per-application registry, redacts invalid LDAP environment values in startup errors, and restricts marked test transports to `APP_ENV=testing`. The zero-value `TLSMode` uses verified StartTLS for LDAP endpoints. Set `TLSModeLDAPS` for implicit TLS on bare hosts or `TLSModePlain` to explicitly permit plaintext.
 - Applications handle user synchronization and command integration in their own storage and command layers.
 - The package supports LDAPv3 simple and anonymous binds and provides directory reads and password verification.
 
@@ -88,7 +90,7 @@ Pure-Go wire support uses [`github.com/go-ldap/ldap/v3`](https://github.com/go-l
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-43 tests · 100 PHP fixtures · 6 fuzz targets (counted by `kit readme`)
+63 tests · 100 PHP fixtures · 7 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

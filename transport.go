@@ -5,15 +5,18 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -36,22 +39,37 @@ type SearchRequest struct {
 
 // String returns search metadata with assertion values masked.
 func (r SearchRequest) String() string {
-	return fmt.Sprintf("SearchRequest{BaseDN:%s, Scope:%d, Filter:%q, Attributes:%q, SizeLimit:%d}",
-		redacted, r.Scope, RedactFilter(r.Filter), r.Attributes, r.SizeLimit)
+	return fmt.Sprintf("SearchRequest{BaseDN:%s, Scope:%d, Filter:%q, Attributes:%d, SizeLimit:%d}",
+		redacted, r.Scope, RedactFilter(r.Filter), len(r.Attributes), r.SizeLimit)
 }
 
 // GoString returns redacted search metadata.
 func (r SearchRequest) GoString() string { return r.String() }
 
+// Format writes redacted metadata for all fmt verbs.
+func (r SearchRequest) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, r.String()) }
+
+// MarshalJSON emits redacted metadata.
+func (r SearchRequest) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		BaseDN                    string
+		Scope                     SearchScope
+		Filter                    string
+		AttributeCount, SizeLimit int
+	}{redacted, r.Scope, RedactFilter(r.Filter), len(r.Attributes), r.SizeLimit})
+}
+
 // LogValue returns redacted search metadata.
 func (r SearchRequest) LogValue() slog.Value { return slog.StringValue(r.String()) }
 
-// SearchResponse carries search entries and indicates whether the entry cap truncated the result.
+// SearchResponse carries local entries and signals search limits and discarded references.
 type SearchResponse struct {
 	// Entries contains results in wire order.
 	Entries []*Entry
 	// SizeLimitExceeded reports an incomplete result due to the client or server cap.
 	SizeLimitExceeded bool
+	// ReferralsReceived reports that LDAP search references were discarded.
+	ReferralsReceived bool
 }
 
 type contextMutex struct {
@@ -78,9 +96,37 @@ func (m *contextMutex) unlock() { <-m.token }
 // TransportSession serializes client operations and tracks identity recovery.
 // Each transport owns one stable session. Its zero value is ready for use.
 type TransportSession struct {
-	lock      contextMutex
-	userBound bool
+	lock           contextMutex
+	needsCleanup   bool
+	bindKind       bindKind
+	bindGeneration uint64
+	serviceClient  *Client
 }
+
+type bindKind uint8
+
+const (
+	bindNone bindKind = iota
+	bindService
+	bindAnonymous
+	bindUser
+)
+
+func (s *TransportSession) setBinding(kind bindKind, generation uint64, client *Client) {
+	s.bindKind, s.bindGeneration, s.needsCleanup = kind, generation, false
+	s.serviceClient = nil
+	if kind == bindService {
+		s.serviceClient = client
+	}
+}
+
+type generationTransport interface {
+	connectionGeneration() uint64
+	bindWithGeneration(context.Context, string, string, bool, bool) (uint64, error)
+	searchWithGeneration(context.Context, SearchRequest, uint64) (SearchResponse, error)
+}
+
+var errConnectionReplaced = errors.New("LDAP connection no longer has the recorded bind identity")
 
 // Transport is the framework-free analogue of LdapRecord LdapInterface.
 type Transport interface {
@@ -90,7 +136,7 @@ type Transport interface {
 	Bind(ctx context.Context, dn, password string) error
 	// BindAnonymous explicitly requests an anonymous session.
 	BindAnonymous(ctx context.Context) error
-	// Search returns entries and whether the search exceeded a size limit.
+	// Search returns local entries and signals entry limits and discarded references.
 	Search(ctx context.Context, request SearchRequest) (SearchResponse, error)
 	// Unbind closes the session connection. Implementations should release it on cleanup.
 	Unbind(ctx context.Context) error
@@ -126,6 +172,8 @@ type WireTransport struct {
 	timeout      time.Duration
 	defaultLimit int
 	tlsConfig    *tls.Config
+	generation   atomic.Uint64
+	managedBind  uint64 // Protected by ioLock.
 	connection   *wire.Conn
 	socket       *ldapFrameConn
 }
@@ -199,6 +247,8 @@ func appendCAs(roots *x509.CertPool, data []byte) bool {
 // Session returns the session shared by clients using this transport.
 func (t *WireTransport) Session() *TransportSession { return &t.session }
 
+func (t *WireTransport) connectionGeneration() uint64 { return t.generation.Load() }
+
 func (t *WireTransport) connect(ctx context.Context) error {
 	if t.connection != nil && !t.connection.IsClosing() {
 		return nil
@@ -228,6 +278,7 @@ func (t *WireTransport) connect(ctx context.Context) error {
 		}
 		t.socket = socket
 		t.connection = wire.NewConn(socket, encrypted)
+		t.generation.Add(1)
 		t.connection.Start()
 		return nil
 	}
@@ -300,27 +351,39 @@ func (t *WireTransport) Bind(ctx context.Context, dn, password string) error {
 	if err := ValidateBindInputs(dn, password); err != nil {
 		return err
 	}
-	return t.bind(ctx, dn, password, false)
+	_, err := t.bindWithGeneration(ctx, dn, password, false, false)
+	return err
 }
 
 // BindAnonymous explicitly requests an anonymous bind.
-func (t *WireTransport) BindAnonymous(ctx context.Context) error { return t.bind(ctx, "", "", true) }
+func (t *WireTransport) BindAnonymous(ctx context.Context) error {
+	_, err := t.bindWithGeneration(ctx, "", "", true, false)
+	return err
+}
 
-func (t *WireTransport) bind(ctx context.Context, dn, password string, anonymous bool) error {
+func (t *WireTransport) bindWithGeneration(ctx context.Context, dn, password string, anonymous, managed bool) (uint64, error) {
 	ctx, cancel := context.WithTimeout(ctx, t.timeout)
 	defer cancel()
 	if err := t.ioLock.lock(ctx); err != nil {
-		return err
+		return 0, err
 	}
 	defer t.ioLock.unlock()
 	if err := t.connect(ctx); err != nil {
-		return err
+		return 0, err
 	}
+	t.managedBind = 0
 	stop := closeOnCancel(ctx, t.socket.raw)
 	t.socket.expected.Store(wire.ApplicationBindResponse)
 	_, err := t.connection.SimpleBind(&wire.SimpleBindRequest{Username: dn, Password: password, AllowEmptyPassword: anonymous})
 	stop()
-	return t.finish(ctx, err, ErrBindFailed)
+	if err := t.finish(ctx, err, ErrBindFailed); err != nil {
+		return 0, err
+	}
+	generation := t.connectionGeneration()
+	if managed {
+		t.managedBind = generation
+	}
+	return generation, nil
 }
 
 func (t *WireTransport) finish(ctx context.Context, err, operation error) error {
@@ -367,8 +430,14 @@ func validateRequest(r SearchRequest) error {
 	return ValidateFilterSyntax(r.Filter)
 }
 
-// Search streams an LDAP search, ignoring referral references and applying the configured deadline and entry cap.
+// Search streams local LDAP entries and signals discarded references without following them.
 func (t *WireTransport) Search(ctx context.Context, request SearchRequest) (SearchResponse, error) {
+	return t.searchWithGeneration(ctx, request, 0)
+}
+
+const maxSearchBytes = 32 << 20
+
+func (t *WireTransport) searchWithGeneration(ctx context.Context, request SearchRequest, generation uint64) (SearchResponse, error) {
 	if err := validateRequest(request); err != nil {
 		return SearchResponse{}, err
 	}
@@ -385,8 +454,13 @@ func (t *WireTransport) Search(ctx context.Context, request SearchRequest) (Sear
 		return SearchResponse{}, err
 	}
 	defer t.ioLock.unlock()
-	if err := t.connect(ctx); err != nil {
-		return SearchResponse{}, err
+	if generation != 0 && (t.connection == nil || t.connection.IsClosing() || t.managedBind != generation || t.connectionGeneration() != generation) {
+		return SearchResponse{}, errConnectionReplaced
+	}
+	if generation == 0 {
+		if err := t.connect(ctx); err != nil {
+			return SearchResponse{}, err
+		}
 	}
 	size := request.SizeLimit
 	if size == 0 {
@@ -401,8 +475,10 @@ func (t *WireTransport) Search(ctx context.Context, request SearchRequest) (Sear
 	t.socket.expected.Store(wire.ApplicationSearchResultDone)
 	response := t.connection.SearchAsync(ctx, r, 0)
 	var out SearchResponse
+	remaining := maxSearchBytes
 	for response.Next() {
 		if ref := response.Referral(); ref != "" {
+			out.ReferralsReceived = true
 			continue
 		}
 		if entry := response.Entry(); entry != nil {
@@ -412,6 +488,13 @@ func (t *WireTransport) Search(ctx context.Context, request SearchRequest) (Sear
 				t.disconnect()
 				out.SizeLimitExceeded = true
 				return out, nil
+			}
+			remaining -= decodedEntryBytes(entry)
+			if remaining < 0 {
+				stop()
+				cancel()
+				t.disconnect()
+				return SearchResponse{}, failure(ErrProtocol, "search exceeded decoded byte budget")
 			}
 			out.Entries = append(out.Entries, decodeEntry(entry))
 		}
@@ -428,16 +511,30 @@ func (t *WireTransport) Search(ctx context.Context, request SearchRequest) (Sear
 	return out, nil
 }
 
-func decodeEntry(entry *wire.Entry) *Entry {
-	out := NewEntry(entry.DN)
+func decodedEntryBytes(entry *wire.Entry) int {
+	size := len(entry.DN)
 	for _, attribute := range entry.Attributes {
+		size += len(attribute.Name)
 		for _, raw := range attribute.ByteValues {
-			if utf8.Valid(raw) && !strings.HasSuffix(asciiLower(attribute.Name), ";binary") {
-				out.InsertValues(attribute.Name, TextValue(string(raw)))
-			} else {
-				out.InsertValues(attribute.Name, BinaryValue(raw))
-			}
+			size += len(raw)
 		}
+	}
+	return size
+}
+
+func decodeEntry(entry *wire.Entry) *Entry {
+	out := &Entry{dn: entry.DN, attributes: make(map[string][]AttributeValue, len(entry.Attributes))}
+	for _, attribute := range entry.Attributes {
+		name := asciiLower(attribute.Name)
+		binary := strings.HasSuffix(name, ";binary")
+		values := make([]AttributeValue, len(attribute.ByteValues))
+		for i, raw := range attribute.ByteValues {
+			values[i] = AttributeValue{raw: string(raw), binary: binary || !utf8.Valid(raw)}
+		}
+		if previous, ok := out.attributes[name]; ok {
+			values = append(previous, values...)
+		}
+		out.attributes[name] = values
 	}
 	return out
 }

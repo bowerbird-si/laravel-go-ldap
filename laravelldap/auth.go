@@ -3,7 +3,9 @@ package laravelldap
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 
@@ -58,18 +60,33 @@ type AuthResult struct {
 	Groups []string
 	// GroupDNs contains resolved group DNs when group lookup is enabled.
 	GroupDNs []string
+	// GroupsTruncated indicates that some group memberships could not be verified or explored.
+	GroupsTruncated bool
 	// Thumbnail contains a copy of the configured binary attribute, if present.
 	Thumbnail []byte
 }
 
 // String shows profile metadata with all directory values redacted.
 func (r AuthResult) String() string {
-	return fmt.Sprintf("laravelldap.AuthResult{Entry:%s, DN:%s, UID:%s, DisplayName:%s, Email:%s, Groups:%d, GroupDNs:%d, ThumbnailBytes:%d}",
-		redacted, redacted, redacted, redacted, redacted, len(r.Groups), len(r.GroupDNs), len(r.Thumbnail))
+	return fmt.Sprintf("laravelldap.AuthResult{Entry:%s, DN:%s, UID:%s, DisplayName:%s, Email:%s, Groups:%d, GroupDNs:%d, ThumbnailBytes:%d, GroupsTruncated:%t}",
+		redacted, redacted, redacted, redacted, redacted, len(r.Groups), len(r.GroupDNs), len(r.Thumbnail), r.GroupsTruncated)
 }
 
 // GoString shows redacted profile metadata.
 func (r AuthResult) GoString() string { return r.String() }
+
+// Format writes redacted metadata for all fmt verbs.
+func (r AuthResult) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, r.String()) }
+
+// MarshalJSON emits redacted metadata.
+func (r AuthResult) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		EntryPresent                     bool
+		DN, UID, DisplayName, Email      string
+		Groups, GroupDNs, ThumbnailBytes int
+		GroupsTruncated                  bool
+	}{r.Entry != nil, redacted, redacted, redacted, redacted, len(r.Groups), len(r.GroupDNs), len(r.Thumbnail), r.GroupsTruncated})
+}
 
 // LogValue shows redacted profile metadata to slog.
 func (r AuthResult) LogValue() slog.Value { return slog.StringValue(r.String()) }
@@ -111,10 +128,7 @@ func (a *Authenticator) FindUser(ctx context.Context, username string) (*AuthRes
 	if a.client == nil {
 		return nil, invalidConfig("authenticator requires an LDAP client")
 	}
-	if err := a.client.BindService(ctx); err != nil {
-		return nil, err
-	}
-	entry, err := a.client.FindUserByFilter(ctx, a.mapping.UserFilter, username, a.requestedAttributes()...)
+	entry, err := a.client.FindUserAsServiceByFilter(ctx, a.mapping.UserFilter, username, a.requestedAttributes()...)
 	if err != nil || entry == nil {
 		return nil, err
 	}
@@ -167,7 +181,7 @@ func (a *Authenticator) buildResult(ctx context.Context, entry *ldap.Entry) (*Au
 	mapping := a.mapping
 	dn := entry.DN()
 	uid, ok := entry.GetProperty(strings.TrimSpace(mapping.IDAttribute))
-	if !ok {
+	if !ok || strings.TrimSpace(uid) == "" {
 		uid = dn
 	}
 	email, _ := entry.GetProperty(strings.TrimSpace(mapping.EmailAttribute))
@@ -186,7 +200,7 @@ func (a *Authenticator) buildResult(ctx context.Context, entry *ldap.Entry) (*Au
 		if err != nil {
 			return nil, err
 		}
-		result.Groups, result.GroupDNs = groups.Names, groups.DNs
+		result.Groups, result.GroupDNs, result.GroupsTruncated = groups.Names, groups.DNs, groups.Truncated
 	}
 	return result, nil
 }

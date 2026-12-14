@@ -85,18 +85,23 @@ func (m *MockTransport) WithAllowAnonymous(allow bool) *MockTransport {
 
 // WithSearchResult registers a complete result for an exact filter.
 func (m *MockTransport) WithSearchResult(filter string, entries ...*ldap.Entry) *MockTransport {
-	return m.withResponse(filter, false, entries)
+	return m.withResponse(filter, false, false, entries)
 }
 
 // WithPartialSearchResult registers a result ending at the server's entry limit.
 func (m *MockTransport) WithPartialSearchResult(filter string, entries ...*ldap.Entry) *MockTransport {
-	return m.withResponse(filter, true, entries)
+	return m.withResponse(filter, true, false, entries)
 }
 
-func (m *MockTransport) withResponse(filter string, partial bool, entries []*ldap.Entry) *MockTransport {
+// WithReferralSearchResult registers local entries alongside a discarded reference.
+func (m *MockTransport) WithReferralSearchResult(filter string, entries ...*ldap.Entry) *MockTransport {
+	return m.withResponse(filter, false, true, entries)
+}
+
+func (m *MockTransport) withResponse(filter string, partial, referred bool, entries []*ldap.Entry) *MockTransport {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.responses[filter] = ldap.SearchResponse{Entries: cloneEntries(entries), SizeLimitExceeded: partial}
+	m.responses[filter] = ldap.SearchResponse{Entries: cloneEntries(entries), SizeLimitExceeded: partial, ReferralsReceived: referred}
 	return m
 }
 

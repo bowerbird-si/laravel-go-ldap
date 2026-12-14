@@ -48,12 +48,12 @@ func (c *Client) acquire(ctx context.Context) (*TransportSession, error) {
 	if err := session.lock.lock(ctx); err != nil {
 		return nil, err
 	}
-	if session.userBound {
+	if session.needsCleanup {
 		if err := c.transport.Unbind(ctx); err != nil {
 			session.lock.unlock()
 			return nil, err
 		}
-		session.userBound = false
+		session.setBinding(bindNone, 0, nil)
 	}
 	return session, nil
 }
@@ -72,12 +72,34 @@ func (c *Client) BindService(ctx context.Context) error {
 func (c *Client) bindServiceLocked(ctx context.Context) error {
 	password := c.config.BindPassword.Value()
 	if c.config.BindDN == "" && password == "" {
-		return c.transport.BindAnonymous(ctx)
+		return c.bindLocked(ctx, bindService, "", "")
 	}
 	if err := ValidateBindInputs(c.config.BindDN, password); err != nil {
 		return err
 	}
-	return c.transport.Bind(ctx, c.config.BindDN, password)
+	return c.bindLocked(ctx, bindService, c.config.BindDN, password)
+}
+
+func (c *Client) bindLocked(ctx context.Context, kind bindKind, dn, password string) error {
+	session := c.transport.Session()
+	session.needsCleanup = true
+	var err error
+	var generation uint64
+	if transport, ok := c.transport.(generationTransport); ok {
+		generation, err = transport.bindWithGeneration(ctx, dn, password, dn == "", true)
+	} else if dn == "" {
+		err = c.transport.BindAnonymous(ctx)
+	} else {
+		err = c.transport.Bind(ctx, dn, password)
+	}
+	if err == nil {
+		err = contextFailure(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	session.setBinding(kind, generation, c)
+	return nil
 }
 
 // BindAnonymous explicitly binds without an identity.
@@ -87,7 +109,7 @@ func (c *Client) BindAnonymous(ctx context.Context) error {
 		return err
 	}
 	defer session.lock.unlock()
-	return c.transport.BindAnonymous(ctx)
+	return c.bindLocked(ctx, bindAnonymous, "", "")
 }
 
 // BindUser checks credentials like Guard::attempt with stayBound enabled.
@@ -101,15 +123,7 @@ func (c *Client) BindUser(ctx context.Context, dn, password string) error {
 		return err
 	}
 	defer session.lock.unlock()
-	session.userBound = true
-	err = c.transport.Bind(ctx, dn, password)
-	if err == nil {
-		err = contextFailure(ctx)
-	}
-	if err == nil {
-		session.userBound = false
-	}
-	return err
+	return c.bindLocked(ctx, bindUser, dn, password)
 }
 
 func (c *Client) buildRequest(q *QueryBuilder) (SearchRequest, error) {
@@ -140,7 +154,7 @@ func (c *Client) Search(ctx context.Context, q *QueryBuilder) ([]*Entry, error) 
 	return response.Entries, err
 }
 
-// SearchResponse returns entries and whether the search stopped at an entry limit.
+// SearchResponse returns entries with flags for entry limits and discarded referrals.
 func (c *Client) SearchResponse(ctx context.Context, q *QueryBuilder) (SearchResponse, error) {
 	r, err := c.buildRequest(q)
 	if err != nil {
@@ -149,7 +163,7 @@ func (c *Client) SearchResponse(ctx context.Context, q *QueryBuilder) (SearchRes
 	return c.search(ctx, r)
 }
 
-// SearchRaw executes a prepared LDAP search and returns any entries within its size cap.
+// SearchRaw executes a prepared LDAP search and returns local entries within its size cap.
 func (c *Client) SearchRaw(ctx context.Context, request SearchRequest) ([]*Entry, error) {
 	result, err := c.search(ctx, request)
 	return result.Entries, err
@@ -172,7 +186,39 @@ func (c *Client) searchLocked(ctx context.Context, request SearchRequest) (Searc
 	if request.SizeLimit == 0 {
 		request.SizeLimit = c.config.EffectiveDefaultSizeLimit()
 	}
-	return c.transport.Search(ctx, request)
+	session := c.transport.Session()
+	var response SearchResponse
+	var err error
+	if transport, ok := c.transport.(generationTransport); ok && (session.bindKind == bindUser || session.bindKind == bindService) {
+		response, err = transport.searchWithGeneration(ctx, request, session.bindGeneration)
+		if errors.Is(err, errConnectionReplaced) {
+			if session.bindKind == bindUser {
+				return SearchResponse{}, failure(ErrTransport, "connection was replaced after user bind; re-authenticate before continuing")
+			}
+			if err := session.serviceClient.bindServiceLocked(ctx); err != nil {
+				return SearchResponse{}, err
+			}
+			response, err = transport.searchWithGeneration(ctx, request, session.bindGeneration)
+			if errors.Is(err, errConnectionReplaced) {
+				return SearchResponse{}, failure(ErrTransport, "connection closed after restoring service bind")
+			}
+		}
+	} else {
+		response, err = c.transport.Search(ctx, request)
+	}
+	if request.SizeLimit > 0 && len(response.Entries) > request.SizeLimit {
+		response.Entries = response.Entries[:request.SizeLimit:request.SizeLimit]
+		response.SizeLimitExceeded = true
+		// Generation-aware transports can restore the previous service identity
+		// or reject a stale user identity. Other transports must bind again.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.config.timeout())
+		defer cancel()
+		session.needsCleanup = c.transport.Unbind(cleanup) != nil
+		if _, ok := c.transport.(generationTransport); !ok && !session.needsCleanup {
+			session.setBinding(bindNone, 0, nil)
+		}
+	}
+	return response, err
 }
 
 // Read performs a base-scope read as in Builder::find.
@@ -192,10 +238,10 @@ func (c *Client) readLocked(ctx context.Context, dn string, attributes []string)
 	res, err := c.searchLocked(ctx, SearchRequest{
 		BaseDN: dn, Scope: ScopeBase, Filter: "(objectClass=*)", Attributes: searchAttributes(attributes), SizeLimit: 1,
 	})
-	if err != nil || len(res.Entries) == 0 {
+	if err != nil {
 		return nil, err
 	}
-	return res.Entries[0], nil
+	return singleMatch(res)
 }
 
 // FindUser returns the sole entry from a completed search, or nil if no entry matches.
@@ -217,6 +263,33 @@ func (c *Client) FindUserByFilter(ctx context.Context, template, username string
 		return nil, err
 	}
 	return c.find(ctx, request)
+}
+
+// FindUserAsServiceByFilter binds the service account and finds one user under a single session lock.
+func (c *Client) FindUserAsServiceByFilter(ctx context.Context, template, username string, attributes ...string) (*Entry, error) {
+	request, err := c.userFilterRequest(template, username, attributes)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.config.timeout())
+	defer cancel()
+	session, err := c.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer session.lock.unlock()
+	return c.findAsServiceLocked(ctx, request)
+}
+
+func (c *Client) findAsServiceLocked(ctx context.Context, request SearchRequest) (*Entry, error) {
+	if err := c.bindServiceLocked(ctx); err != nil {
+		return nil, err
+	}
+	response, err := c.searchLocked(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	return singleMatch(response)
 }
 
 func (c *Client) find(ctx context.Context, request SearchRequest) (*Entry, error) {
@@ -281,14 +354,7 @@ func (c *Client) authenticate(ctx context.Context, request SearchRequest, passwo
 		return nil, err
 	}
 	defer session.lock.unlock()
-	if err := c.bindServiceLocked(ctx); err != nil {
-		return nil, err
-	}
-	response, err := c.searchLocked(ctx, request)
-	if err != nil {
-		return nil, err
-	}
-	entry, err := singleMatch(response)
+	entry, err := c.findAsServiceLocked(ctx, request)
 	if err != nil || entry == nil {
 		return nil, err
 	}
@@ -299,7 +365,7 @@ func (c *Client) authenticateEntryLocked(ctx context.Context, session *Transport
 	if err := ValidateBindInputs(entry.DN(), password); err != nil {
 		return nil, err
 	}
-	session.userBound = true
+	session.needsCleanup = true
 	bindErr := c.transport.Bind(ctx, entry.DN(), password)
 	rebindErr := contextFailure(ctx)
 	if rebindErr == nil {
@@ -312,14 +378,13 @@ func (c *Client) authenticateEntryLocked(ctx context.Context, session *Transport
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.config.timeout())
 		defer cancel()
 		if c.transport.Unbind(cleanup) == nil {
-			session.userBound = false
+			session.setBinding(bindNone, 0, nil)
 		}
 		if bindErr != nil && !errors.Is(bindErr, ErrBindFailed) {
 			return nil, bindErr
 		}
 		return nil, rebindErr
 	}
-	session.userBound = false
 	if errors.Is(bindErr, ErrBindFailed) {
 		return nil, nil
 	}
@@ -330,6 +395,9 @@ func (c *Client) authenticateEntryLocked(ctx context.Context, session *Transport
 }
 
 func singleMatch(response SearchResponse) (*Entry, error) {
+	if response.ReferralsReceived {
+		return nil, resultError(ErrSearchFailed, 10)
+	}
 	if len(response.Entries) >= 2 {
 		return nil, &Error{Kind: ErrAmbiguousUser, Count: len(response.Entries)}
 	}
@@ -355,7 +423,7 @@ func (c *Client) Unbind(ctx context.Context) error {
 	if err := c.transport.Unbind(ctx); err != nil {
 		return err
 	}
-	session.userBound = false
+	session.setBinding(bindNone, 0, nil)
 	return nil
 }
 
@@ -409,6 +477,8 @@ type ResolvedGroups struct {
 	DNs []string
 	// Names lists unique decoded names in discovery order.
 	Names []string
+	// Truncated indicates that some memberships could not be verified or explored.
+	Truncated bool
 }
 
 // UserGroups resolves group membership as in BookStack LdapService::getUserGroups.
@@ -421,6 +491,11 @@ func (c *Client) UserGroups(ctx context.Context, user *Entry, options GroupQuery
 	}
 	if options.MaxGroups == 0 {
 		options.MaxGroups = 256
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.config.timeout())
+	defer cancel()
+	if err := contextFailure(ctx); err != nil {
+		return ResolvedGroups{}, err
 	}
 	switch options.Strategy {
 	case GroupStrategyReverseSearch:
@@ -443,53 +518,91 @@ func (c *Client) memberGroups(ctx context.Context, user *Entry, options GroupQue
 	}
 	type group struct {
 		dn    string
+		name  string
 		depth int
 	}
+	var out ResolvedGroups
 	var queue []group
-	seen := make(map[string]bool)
-	add := func(dns []string, depth int) {
-		for _, raw := range dns {
-			if len(queue) >= options.MaxGroups {
+	seenDN := make(map[string]bool)
+	seenName := make(map[string]bool)
+	remaining := max(int64(options.MaxGroups)*16, 4096)
+	attribute = asciiLower(attribute)
+	add := func(entry *Entry, depth int) error {
+		for _, value := range entry.attributes[attribute] {
+			if err := contextFailure(ctx); err != nil {
+				return err
+			}
+			if remaining == 0 {
+				out.Truncated = true
 				break
+			}
+			remaining--
+			raw, ok := value.Text()
+			if !ok {
+				continue
 			}
 			dn, err := ParseDistinguishedName(raw)
 			if err != nil {
 				continue
 			}
 			key := dn.Normalized()
-			if !seen[key] {
-				seen[key] = true
-				queue = append(queue, group{raw, depth})
+			if seenDN[key] {
+				continue
 			}
+			if len(queue) >= options.MaxGroups {
+				out.Truncated = true
+				break
+			}
+			seenDN[key] = true
+			queue = append(queue, group{raw, dn.FirstValue(), depth})
 		}
+		return nil
 	}
-	add(user.GetAll(attribute), 0)
-	var out ResolvedGroups
+	if err := add(user, 0); err != nil {
+		return ResolvedGroups{}, err
+	}
 	if options.Recursive && len(queue) > 0 {
 		session, err := c.acquire(ctx)
 		if err != nil {
-			return out, err
+			return ResolvedGroups{}, err
 		}
 		defer session.lock.unlock()
 	}
 	for i := 0; i < len(queue); i++ {
+		if err := contextFailure(ctx); err != nil {
+			return ResolvedGroups{}, err
+		}
 		group := queue[i]
-		if options.Recursive && group.depth < depthLimit {
+		if options.Recursive && group.depth >= depthLimit {
+			out.Truncated = true
+		} else if options.Recursive {
 			entry, err := c.readLocked(ctx, group.dn, []string{attribute})
 			if err != nil {
 				var result *Error
 				if errors.As(err, &result) && errors.Is(result, ErrSearchFailed) && result.HasCode && (result.Code == 32 || result.Code == 10) {
+					out.Truncated = true
 					continue
 				}
 				return ResolvedGroups{}, err
 			}
-			if entry != nil {
-				add(entry.GetAll(attribute), group.depth+1)
+			if entry == nil {
+				out.Truncated = true
+				continue
+			}
+			if err := add(entry, group.depth+1); err != nil {
+				return ResolvedGroups{}, err
 			}
 		}
 		out.DNs = append(out.DNs, group.dn)
+		name := group.name
+		if !seenName[name] {
+			seenName[name] = true
+			out.Names = append(out.Names, name)
+		}
 	}
-	out.Names = ExtractGroupNames(out.DNs)
+	if err := contextFailure(ctx); err != nil {
+		return ResolvedGroups{}, err
+	}
 	return out, nil
 }
 
@@ -516,14 +629,17 @@ func (c *Client) reverseGroups(ctx context.Context, user *Entry, options GroupQu
 	if options.BaseDN != "" {
 		q.BaseDN(options.BaseDN)
 	}
-	entries, err := c.Search(ctx, q)
+	response, err := c.SearchResponse(ctx, q)
 	if err != nil {
 		return ResolvedGroups{}, err
 	}
-	var out ResolvedGroups
+	out := ResolvedGroups{Truncated: response.SizeLimitExceeded || response.ReferralsReceived || len(response.Entries) > options.MaxGroups}
 	seenDN := make(map[string]bool)
 	seenName := make(map[string]bool)
-	for _, entry := range entries {
+	for _, entry := range response.Entries {
+		if err := contextFailure(ctx); err != nil {
+			return ResolvedGroups{}, err
+		}
 		if len(out.DNs) == options.MaxGroups {
 			break
 		}
@@ -544,6 +660,9 @@ func (c *Client) reverseGroups(ctx context.Context, user *Entry, options GroupQu
 			seenName[value] = true
 			out.Names = append(out.Names, value)
 		}
+	}
+	if err := contextFailure(ctx); err != nil {
+		return ResolvedGroups{}, err
 	}
 	return out, nil
 }

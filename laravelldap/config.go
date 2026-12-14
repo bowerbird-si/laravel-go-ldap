@@ -1,8 +1,10 @@
 package laravelldap
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"slices"
@@ -38,11 +40,9 @@ type Config struct {
 	Password ldap.Secret
 	// Timeout bounds connection establishment and operations (LDAP_TIMEOUT).
 	Timeout time.Duration
-	// UseSSL selects implicit TLS for bare hosts (LDAP_SSL).
-	UseSSL bool
-	// UseStartTLS requires a StartTLS upgrade for LDAP (LDAP_STARTTLS, LDAP_START_TLS, or LDAP_TLS).
-	// When UseSSL is enabled, bare hosts use implicit TLS.
-	UseStartTLS bool
+	// TLSMode defaults to StartTLS. Set ldap.TLSModePlain to permit plaintext.
+	TLSMode      ldap.TLSMode
+	portExplicit bool
 	// TLSCACert adds a PEM CA bundle or path (LDAP_TLS_CA_CERT).
 	TLSCACert string
 	// FollowReferrals accepts LDAP_FOLLOW_REFERRALS for compatibility. The client always discards referrals.
@@ -79,7 +79,6 @@ func DefaultConfig() Config {
 		DefaultConnection:    defaultConnection,
 		Port:                 core.Port,
 		Timeout:              core.Timeout,
-		UseStartTLS:          true,
 		Version:              core.Version,
 		DefaultSizeLimit:     core.DefaultSizeLimit,
 		UserFilter:           mapping.UserFilter,
@@ -124,16 +123,15 @@ func (c Config) connectionConfig() ldap.Config {
 		Version:          c.Version,
 		DefaultSizeLimit: c.DefaultSizeLimit,
 	}
-	switch {
-	case c.UseSSL || allLDAPS:
+	core.TLSMode = c.TLSMode
+	if core.TLSMode == ldap.TLSModeStartTLS && allLDAPS {
 		core.TLSMode = ldap.TLSModeLDAPS
-		if core.Port == ldap.DefaultLDAPPort {
-			core.Port = ldap.DefaultLDAPSPort
-		}
-	case c.UseStartTLS:
-		core.TLSMode = ldap.TLSModeStartTLS
-	default:
-		core.TLSMode = ldap.TLSModePlain
+	}
+	if core.TLSMode == ldap.TLSModeLDAPS && (core.Port == 0 || core.Port == ldap.DefaultLDAPPort && !c.portExplicit) {
+		core.Port = ldap.DefaultLDAPSPort
+	}
+	if c.portExplicit {
+		core = core.WithPort(core.Port)
 	}
 	ca := strings.TrimSpace(c.TLSCACert)
 	if strings.Contains(ca, "-----BEGIN") {
@@ -196,12 +194,31 @@ func (c Config) String() string {
 	for i, host := range c.Hosts {
 		hosts[i] = ldap.RedactHost(host)
 	}
-	return fmt.Sprintf("laravelldap.Config{Hosts:%q, Port:%d, Timeout:%s, UseSSL:%t, UseStartTLS:%t, Password:%s, TLSCACert:%s, Connections:%d}",
-		hosts, c.Port, c.Timeout, c.UseSSL, c.UseStartTLS, redacted, redacted, len(c.Connections))
+	return fmt.Sprintf("laravelldap.Config{Hosts:%q, Port:%d, Timeout:%s, TLSMode:%d, Password:%s, TLSCACert:%s, Connections:%d}",
+		hosts, c.Port, c.Timeout, c.TLSMode, redacted, redacted, len(c.Connections))
 }
 
 // GoString shows redacted configuration metadata.
 func (c Config) GoString() string { return c.String() }
+
+// Format writes redacted metadata for all fmt verbs.
+func (c Config) Format(w fmt.State, _ rune) { _, _ = io.WriteString(w, c.String()) }
+
+// MarshalJSON emits redacted metadata.
+func (c Config) MarshalJSON() ([]byte, error) {
+	hosts := make([]string, len(c.Hosts))
+	for i, host := range c.Hosts {
+		hosts[i] = ldap.RedactHost(host)
+	}
+	return json.Marshal(struct {
+		Hosts                                             []string
+		Port                                              uint16
+		TLSMode                                           ldap.TLSMode
+		Timeout                                           time.Duration
+		BaseDN, Username, Password, TLSCACert, UserFilter string
+		Connections                                       int
+	}{hosts, c.Port, c.TLSMode, c.Timeout, redacted, redacted, redacted, redacted, ldap.RedactFilter(c.UserFilter), len(c.Connections)})
+}
 
 // LogValue shows redacted configuration metadata to slog.
 func (c Config) LogValue() slog.Value { return slog.StringValue(c.String()) }
@@ -219,36 +236,60 @@ func (c Config) copy() Config {
 }
 
 func (c *Config) readFrom(env *config.Env) error {
-	c.DefaultConnection = env.String("LDAP_CONNECTION", c.DefaultConnection)
+	for _, setting := range []struct {
+		key    string
+		target *string
+	}{
+		{"LDAP_CONNECTION", &c.DefaultConnection},
+		{"LDAP_BASE_DN", &c.BaseDN},
+		{firstEnv(env, "LDAP_USERNAME", "LDAP_DN"), &c.Username},
+		{"LDAP_TLS_CA_CERT", &c.TLSCACert},
+		{"LDAP_USER_FILTER", &c.UserFilter},
+		{"LDAP_ID_ATTRIBUTE", &c.IDAttribute},
+		{"LDAP_EMAIL_ATTRIBUTE", &c.EmailAttribute},
+		{"LDAP_DISPLAY_NAME_ATTRIBUTE", &c.DisplayNameAttribute},
+		{"LDAP_GROUP_ATTRIBUTE", &c.GroupAttribute},
+		{"LDAP_THUMBNAIL_ATTRIBUTE", &c.ThumbnailAttribute},
+	} {
+		if raw, ok := env.Lookup(setting.key); ok {
+			*setting.target = raw
+		}
+	}
 	if raw, ok := env.Lookup(firstEnv(env, "LDAP_HOSTS", "LDAP_HOST", "LDAP_SERVER")); ok {
 		c.Hosts = strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
 		if len(c.Hosts) == 0 {
-			// A supplied list must contain at least one endpoint.
 			c.Hosts = []string{raw}
 		}
 	}
-	c.Port = env.Value("LDAP_PORT", c.Port, parseEnvPort)
-	c.BaseDN = env.String("LDAP_BASE_DN", c.BaseDN)
-	c.Username = env.String(firstEnv(env, "LDAP_USERNAME", "LDAP_DN"), c.Username)
 	if raw, ok := env.Lookup(firstEnv(env, "LDAP_PASSWORD", "LDAP_PASS")); ok {
 		c.Password = ldap.NewSecret(raw)
 	}
-	c.Timeout = env.Value("LDAP_TIMEOUT", c.Timeout, parseEnvTimeout)
-	c.UseSSL = env.Bool("LDAP_SSL", c.UseSSL)
-	c.UseStartTLS = env.Bool(firstEnv(env, "LDAP_STARTTLS", "LDAP_START_TLS", "LDAP_TLS"), c.UseStartTLS)
-	c.TLSCACert = env.String("LDAP_TLS_CA_CERT", c.TLSCACert)
-	c.FollowReferrals = env.Bool("LDAP_FOLLOW_REFERRALS", c.FollowReferrals)
-	c.Version = env.Value("LDAP_VERSION", c.Version, parseEnvVersion)
-	c.DefaultSizeLimit = env.Value("LDAP_DEFAULT_SIZE_LIMIT", c.DefaultSizeLimit, parseEnvSizeLimit)
-	c.UserFilter = env.String("LDAP_USER_FILTER", c.UserFilter)
-	c.IDAttribute = env.String("LDAP_ID_ATTRIBUTE", c.IDAttribute)
-	c.EmailAttribute = env.String("LDAP_EMAIL_ATTRIBUTE", c.EmailAttribute)
-	c.DisplayNameAttribute = env.String("LDAP_DISPLAY_NAME_ATTRIBUTE", c.DisplayNameAttribute)
-	c.GroupAttribute = env.String("LDAP_GROUP_ATTRIBUTE", c.GroupAttribute)
-	c.ThumbnailAttribute = env.String("LDAP_THUMBNAIL_ATTRIBUTE", c.ThumbnailAttribute)
-	c.SyncGroups = env.Bool("LDAP_USER_TO_GROUPS", c.SyncGroups)
-	if err := env.Err(); err != nil {
-		return fmt.Errorf("%w: %w", ldap.ErrConfiguration, err)
+	_, c.portExplicit = env.Lookup("LDAP_PORT")
+	var ssl bool
+	startTLS := true
+	for _, read := range []func() error{
+		func() error { return readEnv(env, "LDAP_PORT", &c.Port, parseEnvPort) },
+		func() error { return readEnv(env, "LDAP_TIMEOUT", &c.Timeout, parseEnvTimeout) },
+		func() error { return readEnv(env, "LDAP_SSL", &ssl, parseEnvBool) },
+		func() error {
+			return readEnv(env, firstEnv(env, "LDAP_STARTTLS", "LDAP_START_TLS", "LDAP_TLS"), &startTLS, parseEnvBool)
+		},
+		func() error { return readEnv(env, "LDAP_FOLLOW_REFERRALS", &c.FollowReferrals, parseEnvBool) },
+		func() error { return readEnv(env, "LDAP_VERSION", &c.Version, parseEnvVersion) },
+		func() error { return readEnv(env, "LDAP_DEFAULT_SIZE_LIMIT", &c.DefaultSizeLimit, parseEnvSizeLimit) },
+		func() error { return readEnv(env, "LDAP_USER_TO_GROUPS", &c.SyncGroups, parseEnvBool) },
+	} {
+		if err := read(); err != nil {
+			return err
+		}
+	}
+	switch {
+	case ssl:
+		c.TLSMode = ldap.TLSModeLDAPS
+	case !startTLS:
+		c.TLSMode = ldap.TLSModePlain
+	default:
+		c.TLSMode = ldap.TLSModeStartTLS
 	}
 	// Check environment inputs before configure callbacks can replace them.
 	core := ldap.Config{Hosts: c.Hosts}
@@ -275,6 +316,30 @@ func firstEnv(env *config.Env, first string, aliases ...string) string {
 		}
 	}
 	return first
+}
+
+func readEnv[T any](env *config.Env, key string, target *T, parse func(string) (T, error)) error {
+	raw, ok := env.Lookup(key)
+	if !ok {
+		return nil
+	}
+	value, err := parse(raw)
+	if err != nil {
+		return invalidConfig(fmt.Sprintf("%s: %s", key, err))
+	}
+	*target = value
+	return nil
+}
+
+func parseEnvBool(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on", "(true)":
+		return true, nil
+	case "0", "false", "no", "off", "(false)":
+		return false, nil
+	default:
+		return false, errors.New("expected a boolean")
+	}
 }
 
 func parseEnvPort(raw string) (uint16, error) {

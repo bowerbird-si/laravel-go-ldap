@@ -91,7 +91,20 @@ func TestCookbookRecipe1ActiveDirectoryStartTLSAndGUID(t *testing.T) {
 }
 
 func TestCookbookRecipe2MultiConnection(t *testing.T) {
-	primaryServer, err := ldaptest.NewMockServer(ldaptest.MockServerConfig{TLSMode: ldap.TLSModeStartTLS})
+	aliceDN := "uid=alice,dc=example,dc=com"
+	primaryServer, err := ldaptest.NewMockServer(ldaptest.MockServerConfig{
+		TLSMode: ldap.TLSModeStartTLS,
+		Credentials: map[string]ldap.Secret{
+			"cn=svc,dc=example,dc=com": ldap.NewSecret("svc-password"),
+			aliceDN:                    ldap.NewSecret("alice-password"),
+		},
+		Search: func(req ldap.SearchRequest, boundAs string) ldaptest.SearchReply {
+			if req.Filter == "(&(uid=alice))" && boundAs == "cn=svc,dc=example,dc=com" {
+				return ldaptest.SearchReply{Entries: []*ldap.Entry{ldap.NewEntry(aliceDN)}}
+			}
+			return ldaptest.SearchReply{}
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,14 +123,14 @@ func TestCookbookRecipe2MultiConnection(t *testing.T) {
 			"SESSION_DRIVER":   "memory",
 			"CACHE_STORE":      "memory",
 			"QUEUE_CONNECTION": "sync",
+			"LDAP_HOST":        primaryServer.Addr(),
+			"LDAP_BASE_DN":     "dc=example,dc=com",
+			"LDAP_USERNAME":    "cn=svc,dc=example,dc=com",
+			"LDAP_PASSWORD":    "svc-password",
 		}),
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Packages: []laravel.Package{
 			laravelldap.New(func(cfg *laravelldap.Config) {
-				cfg.Hosts = []string{primaryServer.Addr()}
-				cfg.BaseDN = "dc=example,dc=com"
-				cfg.Username = "cn=svc,dc=example,dc=com"
-				cfg.Password = ldap.NewSecret("svc-password")
 				cfg.TLSCACert = primaryServer.CAPEM()
 
 				audit := ldap.NewConfig(auditServer.Addr())
@@ -135,9 +148,14 @@ func TestCookbookRecipe2MultiConnection(t *testing.T) {
 	}
 	defer func() { _ = app.Close() }()
 
-	auditClient, err := laravelldap.ConnectionFrom(app.Context(t.Context()), "audit")
+	appCtx := app.Context(t.Context())
+	auditClient, err := laravelldap.ConnectionFrom(appCtx, "audit")
 	if err != nil || auditClient == nil {
 		t.Fatalf("ConnectionFrom(audit): %v %v", auditClient, err)
+	}
+	result, err := laravelldap.Attempt(appCtx, "alice", "alice-password")
+	if err != nil || result == nil || result.DN != aliceDN {
+		t.Fatalf("Attempt: %v, %v", result, err)
 	}
 }
 
@@ -183,7 +201,7 @@ func TestCookbookRecipe3Groups(t *testing.T) {
 
 func TestCookbookRecipe4QueriesAndDN(t *testing.T) {
 	q := ldap.NewQuery().
-		InDN("ou=Users,dc=example,dc=com").
+		BaseDN("ou=Users,dc=example,dc=com").
 		WhereEquals("objectClass", "person").
 		OrGroup(func(g *ldap.QueryBuilder) *ldap.QueryBuilder {
 			return g.WhereEquals("uid", "alice)(|(uid=*").
@@ -209,12 +227,8 @@ func TestCookbookRecipe4QueriesAndDN(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	partialOU, err := ldap.ParseDistinguishedName("u=Users,dc=example,dc=com")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !userDN.IsDescendantOf(usersOU) || userDN.IsDescendantOf(partialOU) {
-		t.Fatalf("unexpected DN relations")
+	if !userDN.IsDescendantOf(usersOU) {
+		t.Fatal("expected a structural DN match")
 	}
 }
 

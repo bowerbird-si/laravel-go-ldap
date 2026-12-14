@@ -19,9 +19,9 @@ Match errors returned by `ldap` and `laravelldap` with `errors.Is` and extract s
 | `ldap.ErrConnection` | TCP dial failure or DNS resolution error across all failover hosts. | Check hostname, port (`389` for StartTLS, `636` for LDAPS), firewall rules, and reachability. |
 | `ldap.ErrBindFailed` | Directory rejected bind (`49` `invalidCredentials`, `8` `strongerAuthRequired`, `13` `confidentialityRequired`). | Verify service credentials and TLS mode; `AuthenticateUser` and `Attempt` map user `ErrBindFailed` to `(nil, nil)`. |
 | `ldap.ErrSearchFailed` | Search failed (`32` `noSuchObject`, `4` `sizeLimitExceeded` on user lookup, `10` `referral`, `50` `insufficientAccessRights`). | Verify `LDAP_BASE_DN`, service account read permissions, and OU scoping. |
-| `ldap.ErrTimeout` | Connect, StartTLS, bind, or streamed search exceeded `Timeout` (`LDAP_TIMEOUT`, default `5s`) or context deadline. | Raise `LDAP_TIMEOUT` or index the search attribute on the directory server. |
-| `ldap.ErrTransport` | Underlying socket I/O error or unexpected disconnect (the transport replaces the connection on the next call). | Inspect network stability and directory idle-disconnect timeouts. |
-| `ldap.ErrProtocol` | Malformed BER frame, mismatched message ID, oversized frame (>16 MiB), or unexpected LDAP response tag. | Check port and TLS alignment (for example, pointing plaintext `ldap://` at an LDAPS port). |
+| `ldap.ErrTimeout` | Connect, StartTLS, bind, streamed search, or group traversal exceeded `Timeout` (`LDAP_TIMEOUT`, default `5s`) or context deadline. | Raise `LDAP_TIMEOUT` or index the search attribute on the directory server. |
+| `ldap.ErrTransport` | Underlying socket I/O error, unexpected disconnect, or replaced connection after a user bind. | Inspect directory idle-disconnect timeouts and bind again if the user connection was replaced. |
+| `ldap.ErrProtocol` | Malformed BER frame, mismatched message ID, unexpected LDAP response, or exceeded BER or search byte budget. | Check port and TLS alignment (for example, pointing plaintext `ldap://` at an LDAPS port). |
 
 ## Common symptoms and fixes
 
@@ -56,7 +56,7 @@ LDAP_STARTTLS=false
 
 ### `ErrSearchFailed` with code `10` (`referral`)
 
-- **Cause:** The transport discards search result references and treats a final referral response as `ErrSearchFailed` (code `10`) even if `LDAP_FOLLOW_REFERRALS=true` is set.
+- **Cause:** A unique-user lookup encountered a discarded reference, or the directory returned a final referral result. Ordinary search results expose discarded references through `SearchResponse.ReferralsReceived`.
 - **Fix:** Set `LDAP_BASE_DN` to the specific users OU (such as `ou=Users,dc=example,dc=com`) instead of a forest root, or query an Active Directory Global Catalog port (`3268` with StartTLS or `3269` with LDAPS).
 
 ### Subsequent operations run as the end user after calling `BindUser`

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/bowerbird-si/laravel-go-ldap"
 	"github.com/bowerbird-si/laravel-go-ldap/ldaptest"
+	ber "github.com/go-asn1-ber/asn1-ber"
 )
 
 func mockServer(t *testing.T, config ldaptest.MockServerConfig) *ldaptest.MockServer {
@@ -53,7 +56,7 @@ func TestWireTLSModesAndAuthentication(t *testing.T) {
 						t.Errorf("wrong search identity or filter: %q, %q", bound, r.Filter)
 					}
 					e := ldap.NewEntry(userDN).WithAttr("Cn", "Alice Doe").WithBinaryAttr("objectGUID", []byte{0xff, 0x00, 0x01})
-					return ldaptest.SearchReply{Entries: []*ldap.Entry{e}, Referrals: []string{"ldap://referral.example.com"}}
+					return ldaptest.SearchReply{Entries: []*ldap.Entry{e}}
 				},
 			})
 			cfg := wireConfig(server, mode)
@@ -174,7 +177,7 @@ func TestConfigEndpointResolution(t *testing.T) {
 			t.Fatalf("endpoint %s: %s %t %v", tc.host, got, upgrade, err)
 		}
 	}
-	for _, bad := range []string{"ldap://service:synthetic-token@example.com", "ldap://example.com/", "example.com?", "example.com#fragment", "https://example.com", "example.com\x00", "example.com:0", "example.com:service", "example.com:"} {
+	for _, bad := range []string{"ldap://service:synthetic-token@example.com", "ldap://example.com/", "example.com?", "example.com#fragment", "https://example.com", "example.com\x00", "example.com:0", "example.com:service", "example.com:", "canary..example.com", "-canary.example.com", "canary-.example.com", "[canary]:389"} {
 		if _, _, err := c.ResolveEndpoint(bad); !errors.Is(err, ldap.ErrConfiguration) || strings.Contains(err.Error(), bad) {
 			t.Fatalf("unsafe host handling for %q", bad)
 		}
@@ -346,9 +349,11 @@ func TestWireCancellationAndOverallDeadline(t *testing.T) {
 
 func TestWireGroupSkipsDanglingDNs(t *testing.T) {
 	const (
-		live     = "cn=Live,dc=example"
-		deleted  = "cn=Deleted,dc=example"
-		referred = "cn=Referred,dc=example"
+		live      = "cn=Live,dc=example"
+		deleted   = "cn=Deleted,dc=example"
+		referred  = "cn=Referred,dc=example"
+		empty     = "cn=Empty,dc=example"
+		reference = "cn=Reference,dc=example"
 	)
 	server := mockServer(t, ldaptest.MockServerConfig{TLSMode: ldap.TLSModePlain, Search: func(req ldap.SearchRequest, _ string) ldaptest.SearchReply {
 		switch req.BaseDN {
@@ -356,6 +361,10 @@ func TestWireGroupSkipsDanglingDNs(t *testing.T) {
 			return ldaptest.SearchReply{Code: 32}
 		case referred:
 			return ldaptest.SearchReply{Code: 10}
+		case empty:
+			return ldaptest.SearchReply{}
+		case reference:
+			return ldaptest.SearchReply{Entries: []*ldap.Entry{ldap.NewEntry(reference)}, Referrals: []string{"ldap://referral.invalid"}}
 		case live:
 			return ldaptest.SearchReply{Entries: []*ldap.Entry{ldap.NewEntry(live).WithAttr("memberOf", live, deleted)}}
 		default:
@@ -368,9 +377,212 @@ func TestWireGroupSkipsDanglingDNs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	user := ldap.NewEntry(userDN).WithAttr("memberOf", live, deleted, referred, "invalid")
+	user := ldap.NewEntry(userDN).WithAttr("memberOf", live, deleted, referred, empty, reference, "invalid")
 	out, err := client.UserGroups(t.Context(), user, ldap.MemberOfGroupOptions("memberOf", true))
-	if err != nil || !reflect.DeepEqual(out.DNs, []string{live}) || server.SearchCount() != 3 {
+	if err != nil || !reflect.DeepEqual(out.DNs, []string{live}) || !out.Truncated || server.SearchCount() != 5 {
 		t.Fatalf("group lookup: %+v %v", out, err)
+	}
+}
+
+func TestWireReverseGroupServerLimit(t *testing.T) {
+	const group = "cn=Team,dc=example"
+	server := mockServer(t, ldaptest.MockServerConfig{TLSMode: ldap.TLSModePlain,
+		Search: func(r ldap.SearchRequest, _ string) ldaptest.SearchReply {
+			if r.SizeLimit != 256 {
+				t.Errorf("reverse group search limit: %d", r.SizeLimit)
+			}
+			return ldaptest.SearchReply{Entries: []*ldap.Entry{ldap.NewEntry(group)}, Code: 4}
+		},
+	})
+	cfg := wireConfig(server, ldap.TLSModePlain)
+	client, err := ldap.NewWithTransport(cfg, dialer(t, cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := client.UserGroups(t.Context(), ldap.NewEntry(userDN), ldap.ReverseSearchGroupOptions("member", ""))
+	if err != nil || !out.Truncated || !reflect.DeepEqual(out.DNs, []string{group}) {
+		t.Fatalf("reverse lookup: %+v, %v", out, err)
+	}
+}
+
+func TestWireDiscardedReferralPreventsUniqueLookups(t *testing.T) {
+	server := mockServer(t, ldaptest.MockServerConfig{TLSMode: ldap.TLSModePlain,
+		Search: func(ldap.SearchRequest, string) ldaptest.SearchReply {
+			return ldaptest.SearchReply{
+				Entries: []*ldap.Entry{ldap.NewEntry(userDN)}, Referrals: []string{"ldap://referral.invalid"},
+			}
+		},
+	})
+	cfg := wireConfig(server, ldap.TLSModePlain)
+	cfg.BindDN, cfg.BindPassword = "", ldap.Secret{}
+	client, err := ldap.NewWithTransport(cfg, dialer(t, cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := ldap.NewQuery().Where("uid", "alice")
+	response, err := client.SearchResponse(t.Context(), q)
+	if err != nil || len(response.Entries) != 1 || !response.ReferralsReceived {
+		t.Fatalf("ordinary search: %+v, %v", response, err)
+	}
+	for name, lookup := range map[string]func() (*ldap.Entry, error){
+		"find":       func() (*ldap.Entry, error) { return client.FindUser(t.Context(), q) },
+		"auth query": func() (*ldap.Entry, error) { return client.AuthenticateQuery(t.Context(), q, userPassword) },
+		"auth filter": func() (*ldap.Entry, error) {
+			return client.AuthenticateUser(t.Context(), "(uid={user})", "alice", userPassword)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			entry, err := lookup()
+			var result *ldap.Error
+			if entry != nil || !errors.Is(err, ldap.ErrSearchFailed) || !errors.As(err, &result) || !result.HasCode || result.Code != 10 {
+				t.Fatalf("lookup: %v, %v", entry, err)
+			}
+		})
+	}
+	if server.BindCount() != 2 || server.ConnectionCount() != 1 {
+		t.Fatalf("lookup sent extra binds or followed a referral")
+	}
+}
+
+func TestWireReplacedBindIdentity(t *testing.T) {
+	for _, asUser := range []bool{false, true} {
+		t.Run(fmt.Sprintf("user=%t", asUser), func(t *testing.T) {
+			boundIdentities := make(chan string, 3)
+			server := mockServer(t, ldaptest.MockServerConfig{TLSMode: ldap.TLSModePlain,
+				Credentials: map[string]ldap.Secret{serviceDN: ldap.NewSecret(servicePassword), userDN: ldap.NewSecret(userPassword)},
+				Search: func(_ ldap.SearchRequest, bound string) ldaptest.SearchReply {
+					boundIdentities <- bound
+					return ldaptest.SearchReply{Entries: []*ldap.Entry{ldap.NewEntry(userDN)}}
+				},
+			})
+			cfg := wireConfig(server, ldap.TLSModePlain)
+			transport := dialer(t, cfg)
+			client, err := ldap.NewWithTransport(cfg, transport)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := serviceDN
+			if asUser {
+				want = userDN
+				err = client.BindUser(t.Context(), userDN, userPassword)
+			} else {
+				err = client.BindService(t.Context())
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := ldap.NewQuery().Where("uid", "alice")
+			if _, err := client.Search(t.Context(), q); err != nil || <-boundIdentities != want {
+				t.Fatalf("initial search failed or used the wrong identity: %v", err)
+			}
+			if err := transport.Unbind(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := transport.Search(t.Context(), ldap.SearchRequest{Filter: userFilter}); err != nil || <-boundIdentities != "" {
+				t.Fatalf("test could not establish a fresh anonymous connection: %v", err)
+			}
+			_, err = client.Search(t.Context(), q)
+			if asUser {
+				if !errors.Is(err, ldap.ErrTransport) || server.SearchCount() != 2 {
+					t.Fatalf("user-bound search after replacement: %v, count %d", err, server.SearchCount())
+				}
+			} else if err != nil || <-boundIdentities != serviceDN || server.BindCount() != 2 {
+				t.Fatalf("service-bound search after replacement: %v", err)
+			}
+		})
+	}
+}
+
+func TestMockServerRequiresStartTLS(t *testing.T) {
+	server := mockServer(t, ldaptest.MockServerConfig{TLSMode: ldap.TLSModeStartTLS})
+	transport := dialer(t, wireConfig(server, ldap.TLSModePlain))
+	check := func(err error) {
+		t.Helper()
+		var result *ldap.Error
+		if !errors.As(err, &result) || !result.HasCode || result.Code != 13 {
+			t.Fatalf("expected confidentialityRequired: %v", err)
+		}
+	}
+	check(transport.BindAnonymous(t.Context()))
+	_, err := transport.Search(t.Context(), ldap.SearchRequest{Filter: userFilter})
+	check(err)
+	if server.BindCount() != 0 || server.SearchCount() != 0 {
+		t.Fatal("mock processed unencrypted LDAP operations")
+	}
+}
+
+func TestWireSearchBudgets(t *testing.T) {
+	large := ldap.NewEntry(userDN).WithAttr("description", strings.Repeat("x", 11<<20))
+	tooManyValues := ldap.NewEntry(userDN).WithAttr("description", make([]string, 16385)...)
+	tooManyAttrs := ldap.NewEntry(userDN)
+	for i := range 4097 {
+		tooManyAttrs.WithAttr(fmt.Sprintf("attr%d", i))
+	}
+	excessElements := ldap.NewEntry(userDN).WithAttr("description", make([]string, 65536)...)
+	for name, reply := range map[string]ldaptest.SearchReply{
+		"attributes":      {Entries: []*ldap.Entry{tooManyAttrs}},
+		"values":          {Entries: []*ldap.Entry{tooManyValues}},
+		"BER elements":    {Entries: []*ldap.Entry{excessElements}},
+		"aggregate bytes": {Entries: []*ldap.Entry{large, large, large}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := mockServer(t, ldaptest.MockServerConfig{TLSMode: ldap.TLSModePlain,
+				Search: func(ldap.SearchRequest, string) ldaptest.SearchReply {
+					if calls.Add(1) == 1 {
+						return reply
+					}
+					return ldaptest.SearchReply{}
+				},
+			})
+			transport := dialer(t, wireConfig(server, ldap.TLSModePlain))
+			req := ldap.SearchRequest{Filter: userFilter, SizeLimit: ldap.UnlimitedSizeLimit}
+			out, err := transport.Search(t.Context(), req)
+			if !errors.Is(err, ldap.ErrProtocol) || len(out.Entries) != 0 {
+				t.Fatalf("budget exceeded: %v, %v", out, err)
+			}
+			if _, err := transport.Search(t.Context(), req); err != nil || server.ConnectionCount() != 2 {
+				t.Fatalf("expected a fresh connection, got %d: %v", server.ConnectionCount(), err)
+			}
+		})
+	}
+}
+
+func TestWireRejectsOversizedHeaderWithoutBody(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	peer := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			peer <- err
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := ber.ReadPacket(conn); err != nil {
+			peer <- err
+			return
+		}
+		if _, err := conn.Write([]byte{0x30, 0x84, 0x01, 0x00, 0x00, 0x01}); err != nil {
+			peer <- err
+			return
+		}
+		var b [1]byte
+		// Send no body and keep the socket open until the client disconnects.
+		_, err = conn.Read(b[:])
+		peer <- err
+	}()
+	cfg := ldap.NewConfig(listener.Addr().String())
+	cfg.TLSMode = ldap.TLSModePlain
+	transport := dialer(t, cfg)
+	if _, err := transport.Search(t.Context(), ldap.SearchRequest{Filter: userFilter}); !errors.Is(err, ldap.ErrProtocol) {
+		t.Fatalf("oversized header: %v", err)
+	}
+	if err := <-peer; !errors.Is(err, io.EOF) {
+		t.Fatalf("client did not disconnect: %v", err)
 	}
 }

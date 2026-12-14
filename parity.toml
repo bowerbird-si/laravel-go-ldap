@@ -26,11 +26,13 @@ verified = 2026-12-14
 [[ability]]
 id = "rfc4515-filter-escaping"
 upstream = "EscapesValues / EscapedValue::forFilter() / ldap_escape(..., LDAP_ESCAPE_FILTER)"
-status = "covered"
+status = "diverged"
 core = true
+reason = "Filter escaping hex-encodes invalid UTF-8 bytes and preserves complete UTF-8 characters when applying an ignore set."
 tests = [
   "conformance_test.go::TestConformance/escape-filter-injection",
   "fuzz_test.go::FuzzEscapeFilter",
+  "release_gate_test.go::TestByteEscapingWithPartialUTF8Ignore",
 ]
 
 [[ability]]
@@ -47,11 +49,13 @@ tests = [
 [[ability]]
 id = "all-bytes-escaping-and-unescape"
 upstream = "EscapedValue::get() (flags = 0) and EscapedValue::unescape()"
-status = "covered"
+status = "diverged"
 core = true
+reason = "All-byte escaping preserves UTF-8 character boundaries when applying the ignore set and always escapes invalid UTF-8 bytes. Unescaping preserves the decoded octets."
 tests = [
   "conformance_test.go::TestConformance/escape-all-utf8",
   "conformance_test.go::TestConformance/unescape-hex-mixed-case",
+  "release_gate_test.go::TestByteEscapingWithPartialUTF8Ignore",
 ]
 
 [[ability]]
@@ -71,11 +75,12 @@ id = "distinguished-name-relations-and-builder"
 upstream = "DistinguishedName (isChildOf, isParentOf, isDescendantOf, isAncestorOf, isSiblingOf) and DistinguishedNameBuilder"
 status = "diverged"
 core = true
-reason = "Relations compare entire RDNs and all their assertions. The builder validates attribute types."
+reason = "Relations compare complete RDNs and distinguish BER hexstrings from literal hashes. The builder validates seeds and preserves multi-valued RDNs."
 tests = [
   "conformance_test.go::TestConformance/dn-relations-partial-rdn-suffix",
   "conformance_test.go::TestConformance/dn-builder-prepend-append",
   "client_security_test.go::TestRDNStructureAndFilterGuards",
+  "release_gate_test.go::TestDistinguishedNameBuilderSeedPreservesAssertions",
 ]
 
 [[ability]]
@@ -99,6 +104,7 @@ tests = [
   "conformance_test.go::TestConformance/guid-binary-to-string-ad",
   "conformance_test.go::TestConformance/guid-string-uppercase",
   "client_security_test.go::TestEntryIdentifiersAndRedaction",
+  "release_gate_test.go::TestCoreJSONAndFormatterRedaction",
 ]
 
 [[ability]]
@@ -106,12 +112,16 @@ id = "user-filter-templates-and-group-extraction"
 upstream = "BookStack LdapService::buildFilter (${user}/{user}) and group DN CN extraction / recursive memberOf & reverse group search"
 status = "diverged"
 core = true
-reason = "Templates require a value placeholder and successful validation. Group names use decoded first RDN values. Recursive lookups use depth and count caps."
+reason = "Templates require a value placeholder and successful validation. Group lookup returns decoded names, bounds traversal, and marks incomplete or unverified results."
 tests = [
   "conformance_test.go::TestConformance/bookstack-user-filter-placeholder-in-username",
   "conformance_test.go::TestConformance/bookstack-group-names-extract",
   "client_security_test.go::TestGroupTraversal",
   "wire_server_test.go::TestWireGroupSkipsDanglingDNs",
+  "release_gate_test.go::TestGroupTraversalTruncation",
+  "release_gate_test.go::TestGroupsShareOneDeadline",
+  "release_gate_test.go::TestReverseGroupsSignalsPartialResults",
+  "wire_server_test.go::TestWireReverseGroupServerLimit",
 ]
 
 [[ability]]
@@ -125,6 +135,8 @@ tests = [
   "client_security_test.go::TestSingleMatchFailsClosed",
   "client_security_test.go::TestCancellationAndSharedSession",
   "wire_server_test.go::TestWireFailedServiceRebindAndDiagnosticRedaction",
+  "wire_server_test.go::TestWireDiscardedReferralPreventsUniqueLookups",
+  "wire_server_test.go::TestWireReplacedBindIdentity",
 ]
 
 [[ability]]
@@ -132,19 +144,26 @@ id = "connection-config-tls-and-referrals"
 upstream = "Configuration\\DomainConfiguration and config/ldap.php"
 status = "diverged"
 core = true
-reason = "The transport defaults to verified StartTLS, ignores referrals and enforces a deadline and entry cap for each search."
+reason = "The transport defaults to verified StartTLS, flags discarded references, validates BER envelopes, and bounds search time, entry count and response bytes."
 tests = [
   "wire_server_test.go::TestConfigEndpointResolution",
   "wire_server_test.go::TestWireTLSModesAndAuthentication",
   "wire_server_test.go::TestWireTLSFailsClosedAndFailover",
   "wire_server_test.go::TestWireSearchLimitsAndProtocol",
+  "release_gate_test.go::TestClientEnforcesCustomTransportLimit",
+  "wire_server_test.go::TestWireRejectsOversizedHeaderWithoutBody",
+  "wire_server_test.go::TestWireSearchBudgets",
+  "wire_frame_test.go::TestLDAPResultAndControlEnvelope",
+  "wire_frame_test.go::TestLDAPBERBudgetIncludesControls",
+  "fuzz_test.go::FuzzLDAPFrame",
 ]
 
 [[ability]]
 id = "laravel-service-provider-and-manager"
 upstream = "LdapServiceProvider, LdapAuthServiceProvider, and Container multi-connection registry"
-status = "covered"
+status = "diverged"
 core = true
+reason = "Registration installs a per-application registry, defaults to StartTLS, validates LDAP settings with redacted startup errors, and restricts marked test transports to APP_ENV=testing."
 tests = [
   "laravelldap/adapter_test.go::TestLdapRecordEnvironment",
   "laravelldap/adapter_test.go::TestBookStackEnvironment",
@@ -153,6 +172,11 @@ tests = [
   "laravelldap/adapter_test.go::TestUnconfiguredPackage",
   "laravelldap/adapter_test.go::TestManagerRegistry",
   "laravelldap/adapter_test.go::TestAuthenticatorBookStackMapping",
+  "laravelldap/adapter_test.go::TestAdapterTLSMode",
+  "laravelldap/adapter_test.go::TestInvalidEnvironmentValuesAreRedacted",
+  "laravelldap/adapter_test.go::TestAdapterJSONAndFormatterRedaction",
+  "laravelldap/adapter_test.go::TestAuthResultTruncatedGroupsAndBlankUID",
+  "laravelldap/adapter_test.go::TestAuthenticatorFindUserKeepsServiceIdentity",
 ]
 
 [[ability]]
@@ -163,6 +187,7 @@ core = false
 tests = [
   "client_security_test.go::TestOfflineAuthenticationAndLimits",
   "example_test.go::Example",
+  "wire_server_test.go::TestMockServerRequiresStartTLS",
 ]
 
 [[ability]]
