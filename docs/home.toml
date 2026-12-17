@@ -2,7 +2,7 @@
 # docs/index.md. Keep the claims in step with the README; every example here is checked against it.
 
 tagline = "Pure-Go LDAPv3 client, RFC 4515/4514 escaping, directory queries, and Laravel for Go auth adapter."
-lead = "Go port of directorytree/ldaprecord-laravel v4.0.6 and directorytree/ldaprecord v4.1.3 verified against 100 PHP 8.4 fixtures. Built with pure-Go go-ldap/ldap/v3 and crypto/tls, StartTLS by default, RFC 4513 empty-password guards, in-process MockServer and MockTransport testing, and a Laravel for Go v0.3.0 adapter."
+lead = "Go port of directorytree/ldaprecord-laravel v4.0.6 and directorytree/ldaprecord v4.1.3 verified against 100 PHP 8.4 fixtures. Built with pure-Go go-ldap/ldap/v3 and crypto/tls, StartTLS by default, RFC 4513 empty-password guards, in-process MockServer and MockTransport testing, and a Laravel for Go v0.4.0 adapter."
 install = "go get github.com/bowerbird-si/laravel-go-ldap"
 
 [[feature]]
@@ -22,7 +22,7 @@ title = "Fail-closed auth and group sync"
 text = "Rejects blank usernames, empty passwords, and NUL bytes before I/O, fails closed on ErrAmbiguousUser or sizeLimitExceeded, rebinds the service account under a shared TransportSession lock, and bounds recursive group lookups."
 
 [[feature]]
-title = "Laravel for Go v0.3.0 adapter"
+title = "Laravel for Go v0.4.0 adapter"
 text = "Register laravelldap.New() to load ldaprecord-laravel and BookStack LDAP_* env vars, validate config at boot, manage named connections, and resolve users with laravelldap.Attempt."
 
 [[feature]]

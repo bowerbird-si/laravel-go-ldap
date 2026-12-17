@@ -17,7 +17,7 @@ Go port of [`directorytree/ldaprecord-laravel`](https://github.com/DirectoryTree
 The module splits into three Go packages:
 
 - `github.com/bowerbird-si/laravel-go-ldap` (`ldap`): framework-free core client, RFC 4515/4514 escaping, Distinguished Name parser and builder, `QueryBuilder`, Active Directory `GUID`, `Entry`, and `WireTransport`.
-- `github.com/bowerbird-si/laravel-go-ldap/laravelldap`: Laravel for Go (`go.laravel.com v0.3.0`) package, `LDAP_*` configuration loader, multi-connection `Manager`, and `Authenticator`.
+- `github.com/bowerbird-si/laravel-go-ldap/laravelldap`: Laravel for Go (`go.laravel.com v0.4.0`) package, `LDAP_*` configuration loader, multi-connection `Manager`, and `Authenticator`.
 - `github.com/bowerbird-si/laravel-go-ldap/ldaptest`: offline `MockTransport` fake and in-process RFC 4511 `MockServer` for testing without a live directory.
 
 The wire transport uses pure-Go [`github.com/go-ldap/ldap/v3`](https://github.com/go-ldap/ldap) (MIT) and [`github.com/go-asn1-ber/asn1-ber`](https://github.com/go-asn1-ber/asn1-ber) (MIT) with Go's standard `crypto/tls`, requiring no C `libldap` or OpenSSL bindings.

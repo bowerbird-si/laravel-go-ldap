@@ -5,7 +5,7 @@ Install `laravel-go-ldap`, run an offline authentication example, and register t
 ## Prerequisites
 
 - Go 1.27 or newer
-- Laravel for Go (`go.laravel.com v0.3.0`) when using the `laravelldap` adapter package
+- Laravel for Go (`go.laravel.com v0.4.0`) when using the `laravelldap` adapter package
 
 ## Install
 
