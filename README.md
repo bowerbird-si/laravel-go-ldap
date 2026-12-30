@@ -90,7 +90,7 @@ Pure-Go wire support uses [`github.com/go-ldap/ldap/v3`](https://github.com/go-l
 The core `ldap` and `ldaptest` packages are tested on `GOARCH=386`. The `laravelldap` adapter targets 64-bit platforms.
 
 <!-- kit:counts -->
-71 tests · 100 PHP fixtures · 7 fuzz targets (counted by `kit readme`)
+73 tests · 100 PHP fixtures · 7 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
