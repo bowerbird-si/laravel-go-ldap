@@ -268,3 +268,42 @@ func (t *excessEntryTransport) Unbind(context.Context) error               { ret
 func (t *excessEntryTransport) Search(context.Context, ldap.SearchRequest) (ldap.SearchResponse, error) {
 	return ldap.SearchResponse{Entries: t.entries}, nil
 }
+
+func TestMemberRangeContinuation(t *testing.T) {
+	const dn = "uid=test,dc=example"
+	const a = "cn=A,dc=example"
+	const b = "cn=B,dc=example"
+	user := ldap.NewEntry(dn).WithAttr("memberOf;range=0-0", a)
+	for _, tc := range []struct {
+		name, key               string
+		values                  []string
+		maxGroups, reads, count int
+		truncated               bool
+	}{
+		{"complete", "memberOf;range=1-*", []string{b}, 2, 1, 2, false},
+		{"duplicate final", "memberOf;range=1-*", []string{a}, 2, 1, 1, false},
+		{"repeated", "memberOf;range=0-0", []string{b}, 3, 1, 1, true},
+		{"empty", "memberOf;range=1-*", nil, 3, 1, 1, true},
+		{"missing final", "memberOf;range=1-1", []string{b}, 3, 2, 2, true},
+		{"gap", "memberOf;range=2-*", []string{b}, 3, 1, 1, true},
+		{"limit", "memberOf;range=1-*", []string{b}, 1, 0, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := ldaptest.NewMockTransport().WithEntry(ldap.NewEntry(dn).WithAttr(tc.key, tc.values...))
+			client, err := ldap.NewWithTransport(ldap.NewConfig("ldap.example.com"), fake)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts := ldap.MemberOfGroupOptions("memberOf", false)
+			opts.MaxGroups = tc.maxGroups
+			got, err := client.UserGroups(t.Context(), user, opts)
+			reads := fake.RecordedSearches()
+			if err != nil || len(reads) != tc.reads || got.Truncated != tc.truncated || len(got.DNs) != tc.count {
+				t.Fatalf("groups=%+v reads=%d err=%v", got, len(reads), err)
+			}
+			if len(reads) > 0 && !slices.Equal(reads[0].Attributes, []string{"memberof;range=1-*"}) {
+				t.Fatal(reads[0].Attributes)
+			}
+		})
+	}
+}

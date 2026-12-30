@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -595,6 +596,11 @@ func (c *Client) userGroupsLocked(ctx context.Context, user *Entry, options Grou
 	}
 }
 
+func incompleteGroupRead(err error) bool {
+	var result *Error
+	return errors.As(err, &result) && errors.Is(result, ErrSearchFailed) && result.HasCode && (result.Code == 32 || result.Code == 10 || result.Code == 4)
+}
+
 func (c *Client) memberGroups(ctx context.Context, user *Entry, options GroupQueryOptions, hasLock bool) (ResolvedGroups, error) {
 	attribute := options.Attribute
 	if attribute == "" {
@@ -616,7 +622,22 @@ func (c *Client) memberGroups(ctx context.Context, user *Entry, options GroupQue
 	remaining := max(int64(options.MaxGroups)*16, 4096)
 	attribute = asciiLower(attribute)
 	rangePrefix := attribute + ";range="
-	completeRange := rangePrefix + "0-*"
+	// Keep continuation reads under the same bind and deadline as recursion.
+	var owned *TransportSession
+	defer func() {
+		if owned != nil {
+			owned.lock.unlock()
+		}
+	}()
+	lock := func() error {
+		if hasLock || owned != nil {
+			return nil
+		}
+		var err error
+		owned, err = c.acquire(ctx)
+		return err
+	}
+	pagesLeft := options.MaxGroups
 	addValues := func(values []AttributeValue, depth int) error {
 		for _, value := range values {
 			if err := contextFailure(ctx); err != nil {
@@ -654,32 +675,61 @@ func (c *Client) memberGroups(ctx context.Context, user *Entry, options GroupQue
 		if err := addValues(entry.attributes[attribute], depth); err != nil {
 			return err
 		}
-		var rangedKeys []string
-		for key := range entry.attributes {
-			if strings.HasPrefix(key, rangePrefix) {
-				rangedKeys = append(rangedKeys, key)
+		expected := 0
+		dn := entry.DN()
+		for {
+			var key string
+			for name := range entry.attributes {
+				if strings.HasPrefix(name, rangePrefix) {
+					if key != "" {
+						out.Truncated = true
+						return nil
+					}
+					key = name
+				}
 			}
-		}
-		slices.Sort(rangedKeys)
-		for _, key := range rangedKeys {
-			if key != completeRange {
+			if key == "" && expected == 0 {
+				return nil
+			}
+			values := entry.attributes[key]
+			start, end, ok := strings.Cut(strings.TrimPrefix(key, rangePrefix), "-")
+			if !ok || start != strconv.Itoa(expected) || len(values) == 0 {
 				out.Truncated = true
+				return nil
 			}
-			if err := addValues(entry.attributes[key], depth); err != nil {
+			if err := addValues(values, depth); err != nil {
 				return err
 			}
+			if end == "*" {
+				return nil
+			}
+			expected += len(values)
+			if end != strconv.Itoa(expected-1) || len(queue) >= options.MaxGroups || remaining == 0 || pagesLeft == 0 {
+				out.Truncated = true
+				return nil
+			}
+			pagesLeft--
+			if err := lock(); err != nil {
+				return err
+			}
+			next, err := c.readLocked(ctx, dn, []string{rangePrefix + strconv.Itoa(expected) + "-*"})
+			if err != nil && !incompleteGroupRead(err) {
+				return err
+			}
+			if next == nil {
+				out.Truncated = true
+				return nil
+			}
+			entry = next
 		}
-		return nil
 	}
 	if err := add(user, 0); err != nil {
 		return ResolvedGroups{}, err
 	}
-	if !hasLock && options.Recursive && len(queue) > 0 {
-		session, err := c.acquire(ctx)
-		if err != nil {
+	if options.Recursive && len(queue) > 0 {
+		if err := lock(); err != nil {
 			return ResolvedGroups{}, err
 		}
-		defer session.lock.unlock()
 	}
 	for i := 0; i < len(queue); i++ {
 		if err := contextFailure(ctx); err != nil {
@@ -691,8 +741,7 @@ func (c *Client) memberGroups(ctx context.Context, user *Entry, options GroupQue
 		} else if options.Recursive {
 			entry, err := c.readLocked(ctx, group.dn, []string{attribute})
 			if err != nil {
-				var result *Error
-				if errors.As(err, &result) && errors.Is(result, ErrSearchFailed) && result.HasCode && (result.Code == 32 || result.Code == 10 || result.Code == 4) {
+				if incompleteGroupRead(err) {
 					out.Truncated = true
 					continue
 				}

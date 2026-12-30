@@ -770,3 +770,19 @@ func TestAuthenticatorFindUserKeepsServiceIdentity(t *testing.T) {
 		t.Fatalf("search ran under the wrong identity: %v", searches)
 	}
 }
+
+func TestStructuredStartupErrorsRedactValues(t *testing.T) {
+	const canary = "synthetic-canary-999"
+	for key, value := range map[string]string{
+		"LDAP_HOSTS":       "ldap://" + canary + "@ldap.example.com",
+		"LDAP_USER_FILTER": "(uid=" + canary,
+		"LDAP_TLS_CA_CERT": "-----BEGIN CERTIFICATE-----\n" + canary + "\n-----END CERTIFICATE-----",
+	} {
+		t.Run(key, func(t *testing.T) {
+			_, err := boot(t, map[string]string{"LDAP_HOST": "ldap.example.com", key: value}, laravelldap.New())
+			if err == nil || strings.Contains(fmt.Sprintf("%v %+v %#v", err, err, err), canary) {
+				t.Fatal("expected redacted startup error")
+			}
+		})
+	}
+}

@@ -6,6 +6,26 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `UserGroups` follows Active Directory membership ranges under the lookup deadline. A completed range no longer sets `Truncated`.
+
+### Migration from 0.3
+
+Before, applications could request missing pages separately:
+
+```go
+groups, err := client.UserGroups(ctx, user, options)
+if err == nil && groups.Truncated { fetchMore(ctx, user) }
+```
+
+After, handle any remaining gaps explicitly:
+
+```go
+groups, err := client.UserGroups(ctx, user, options)
+if err != nil || groups.Truncated { return }
+```
+
 ## [0.3.0] - 2026-12-28
 
 Requires `go.laravel.com` v0.7.0 (was v0.4.0).
